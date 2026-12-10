@@ -19,7 +19,7 @@ import pandas as pd
 
 CONFIG_SHEET = "_펀드설정"
 CONFIG_HEADER = ["계좌", "시장", "종목수", "리밸주기", "비중방식", "개시일", "최종리밸일",
-                "초기자본", "현금"]
+                "초기자본", "현금", "레짐반영", "최소비중"]
 NAV_SHEET = "_기준가"
 NAV_HEADER = ["날짜", "계좌", "평가액", "현금", "NAV", "기준가"]
 _COST = 0.003
@@ -43,10 +43,30 @@ def _config_ws():
 
 def save_config(account: str, market: str, n_stocks: int,
                 rebalance_days: int, weighting: str, start_date: str,
-                capital: float = 0, cash: float = 0) -> None:
+                capital: float = 0, cash: float = 0,
+                regime: bool = False, floor: float = 0.0) -> None:
     _config_ws().append_row([account, market, n_stocks, rebalance_days,
                              weighting, start_date, start_date,
-                             round(float(capital), 2), round(float(cash), 2)])
+                             round(float(capital), 2), round(float(cash), 2),
+                             "Y" if regime else "", round(float(floor), 2)])
+
+
+def regime_setting(cfg: dict) -> tuple[bool, float]:
+    """펀드 설정 → (레짐 반영 여부, 최소 주식 비중)."""
+    on = str(cfg.get("레짐반영") or "").strip().upper() == "Y"
+    try:
+        floor = float(cfg.get("최소비중") or 0)
+    except (TypeError, ValueError):
+        floor = 0.0
+    return on, floor
+
+
+def set_regime(account: str, on: bool, floor: float = 0.0) -> None:
+    ws = _config_ws()
+    i = _find_account_row(ws, account)
+    if i:
+        ws.update_cell(i, 10, "Y" if on else "")
+        ws.update_cell(i, 11, round(float(floor), 2))
 
 
 def load_configs() -> list[dict]:
@@ -187,8 +207,29 @@ def process_rebalances(dry: bool = False) -> list[str]:
         spent = 0.0
         n_new = max(0, n_stocks - len(keep_codes))
         entry_names = []
+        # 레짐 반영 펀드: 신규 매수 한도 = 목표 주식 비중 × NAV − 유지 종목 평가액
+        # (기존 보유분을 강제로 줄이지는 않음 — 신규 편입만 제한)
+        buy_cap = avail
+        regime_note = ""
+        reg_on, reg_floor = regime_setting(cfg)
+        if reg_on:
+            try:
+                from . import regime as _regime
+                rv = _regime.realized_vol(bench["close"])
+                expo = _regime.exposure(rv, floor=reg_floor)
+                kept_val = 0.0
+                for p in positions:
+                    if p.code in keep_codes:
+                        d = data.get(p.code)
+                        px = float(d["close"].iloc[-1]) if d is not None and len(d) else float(p.buy_price)
+                        kept_val += px * p.quantity
+                buy_cap = min(avail, max(0.0, expo * (kept_val + avail) - kept_val))
+                regime_note = (f"   레짐 반영: 변동성 {rv:.0%} → 목표 주식 비중 {expo:.0%}"
+                               f" (신규 매수 한도 {buy_cap:,.0f})")
+            except Exception as e:
+                regime_note = f"   레짐 반영 실패(미적용): {e}"
         if n_new > 0 and (dry or avail > 0):
-            budget = (avail / n_new) if not dry else 0.0
+            budget = (buy_cap / n_new) if not dry else 0.0
             rets = {c: d.copy().assign(date=lambda x: pd.to_datetime(x["date"]))
                     .set_index("date")["close"].pct_change().tail(120)
                     for c, d in data.items()}
@@ -244,6 +285,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
         lines.append(f"   편출: {', '.join(exit_names) or '없음 (전원 버퍼 내 유지)'}")
         if entry_names:
             lines.append(f"   편입: {', '.join(entry_names)}")
+        if regime_note:
+            lines.append(regime_note)
         if not dry and (proceeds or spent):
             lines.append(f"   현금 잔고: {avail - spent:,.0f}")
 

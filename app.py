@@ -1821,6 +1821,18 @@ elif mode == MODE_PORTFOLIO:
                                   key=f"reco_cap_txt_{_rmkt}")
         reco_cap = float(re.sub(r"[^\d]", "", _cap_txt) or 0)
         rc3.caption(f"적용: **{reco_cap:,.0f}{_runit}**" if reco_cap > 0 else "⚠️ 금액을 입력하세요")
+        rg1, rg2 = st.columns([2, 1])
+        reco_regime = rg1.checkbox(
+            "🌦️ 레짐 반영 — 시장이 불안할수록 주식 비중을 줄이고 현금 보유", value=True, key="reco_regime",
+            help="주식 비중 = 15% ÷ 지수 20일 변동성 (최대 100%). 1년 백테스트에서 최대 낙폭 −55% → −23%, "
+                 "샤프 0.66 → 0.79. 대가: 수익 약 −8%p (변동성 큰 상승장에서도 비중을 줄임).",
+        )
+        reco_floor = rg2.selectbox(
+            "최소 주식 비중", [0.0, 0.25, 0.4, 0.6], index=0, key="reco_floor",
+            format_func=lambda v: "하한 없음 (공식 그대로)" if v == 0 else f"{v:.0%}",
+            disabled=not reco_regime,
+            help="하한을 두면 반등을 덜 놓치지만 폭락 방어력은 약해집니다. 백테스트는 '하한 없음' 기준.",
+        )
         if st.button("🔮 추천 포트폴리오 생성", type="primary", key="reco_btn",
                      disabled=reco_cap <= 0):
             with st.status("스크리너 실행 중... (30~60초)", expanded=True) as _rs:
@@ -1830,6 +1842,7 @@ elif mode == MODE_PORTFOLIO:
                         market=_rmkt, n_stocks=int(reco_n),
                         weighting={v: k for k, v in fund_agent.WEIGHT_LABELS.items()}[reco_w_label],
                         capital=float(reco_cap),
+                        regime_adjust=bool(reco_regime), floor=float(reco_floor),
                         progress=lambda i, t, n: _rbar.progress(i / t, text=f"{i}/{t} — {n}"),
                     )
                     _rs.update(label="✅ 추천 생성 완료", state="complete", expanded=False)
@@ -1861,6 +1874,17 @@ elif mode == MODE_PORTFOLIO:
                 f"{_reco['run_date']} 기준 · 투자 {_rfmt(_reco['invested'])} + 현금 {_rfmt(_reco['cash'])} · "
                 f"{fund_agent.WEIGHT_LABELS.get(_reco['weighting'], _reco['weighting'])}"
             )
+            _rvol = _reco.get("regime_vol")
+            if _reco.get("regime_adjust") and _rvol:
+                _rex = _reco.get("exposure", 1.0)
+                st.info(
+                    f"🌦️ **레짐 반영**: 지수 변동성 {_rvol:.0%} → 주식 **{_rex:.0%}** / 현금 {1 - _rex:.0%}"
+                    + (" (변동성 낮음 — 축소 없음)" if _rex >= 0.999 else
+                       " · 변동성이 내려가면 다음 추천·리밸런싱에서 주식 비중이 다시 늘어납니다.")
+                )
+            elif _rvol:
+                st.caption(f"🌦️ 레짐 미반영 (현재 지수 변동성 {_rvol:.0%} — 반영 시 주식 "
+                           f"{regime.exposure(_rvol):.0%})")
             if _fw:
                 _cs = _reco.get("corr_skipped") or []
                 st.caption(
@@ -1907,6 +1931,8 @@ elif mode == MODE_PORTFOLIO:
                             start_date=_reco["run_date"],
                             capital=float(_reco["capital"]),
                             cash=float(_reco["cash"]),
+                            regime=bool(_reco.get("regime_adjust")),
+                            floor=float(_reco.get("regime_floor") or 0),
                         )
                     ss.pf_selected = reco_name
                     _msg = (f"✅ 펀드 '{reco_name}' 개시 — {_n_saved}종목, 4주 주기 자동 리밸런싱이 "
@@ -2001,6 +2027,19 @@ elif mode == MODE_PORTFOLIO:
                             _fhead += (f" · 같은 기간 {'S&P500' if _fmkt == 'US' else 'KOSPI'} {_fbm:+.1%}"
                                        f" → 초과 **{(_fret - _fbm) * 100:+.1f}%p**")
                     st.markdown(_fhead)
+                _freg_on, _freg_floor = live_fund.regime_setting(_fcfg)
+                _freg_new = st.toggle(
+                    "🌦️ 리밸런싱 때 레짐 반영 (변동성 높으면 신규 매수 축소)",
+                    value=_freg_on, key=f"freg_{selected_pf}",
+                    help="켜면 4주 리밸런싱 때 목표 주식 비중(15% ÷ 지수 변동성)을 넘는 신규 매수를 하지 않고 "
+                         "현금으로 둡니다. 이미 보유한 종목을 강제로 줄이지는 않습니다.",
+                )
+                if _freg_new != _freg_on:
+                    try:
+                        live_fund.set_regime(selected_pf, _freg_new, _freg_floor)
+                        st.toast("레짐 반영 " + ("켜짐" if _freg_new else "꺼짐"))
+                    except Exception as e:
+                        st.error(f"설정 저장 실패: {e}")
                 if _navs:
                     _last = _navs[-1]
                     _unit = _fnum(_last.get("기준가"))

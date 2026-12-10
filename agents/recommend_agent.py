@@ -99,8 +99,12 @@ def build(
     weighting: str = "equal",
     capital: float = 10_000_000,
     progress: ProgressCb = None,
+    regime_adjust: bool = False,
+    floor: float = 0.0,
 ) -> dict:
     """
+    regime_adjust : True면 지수 변동성에 따라 주식 비중 축소 (나머지 현금)
+    floor         : 레짐 반영 시 최소 주식 비중 (0~1)
     market    : "KR" | "US"
     n_stocks  : 편입 종목 수
     weighting : "equal" | "inv_vol" | "score" (score = 멀티팩터 컴포지트 비례)
@@ -150,9 +154,35 @@ def build(
     atr_pcts = {r["code"]: r["atr_pct"] for r in rows if r["atr_pct"]}
     weights = fund_agent._weights(weighting, codes, scores, sigmas, atr_pcts)
 
+    # ── 3.5 레짐 반영: 변동성 타겟팅으로 주식 비중 조절 ──────────────────
+    from . import regime
+    try:
+        regime_vol = regime.realized_vol(bench["close"])
+    except Exception:
+        regime_vol = None
+    expo = regime.exposure(regime_vol, floor=floor) if (regime_adjust and regime_vol) else 1.0
+
+    w = {c: weights[c] * expo for c in codes}
+    if expo < 1.0:
+        # 비중 축소로 1주도 못 사는 종목은 빼고, 그 몫을 살 수 있는 종목에 재배분
+        # (목표 주식 비중을 유지 — 소액 계좌에서 과도한 현금화 방지)
+        target_total = sum(w.values())
+        price_of = {r["code"]: r["price"] for r in rows}
+        live = [c for c in codes if price_of[c] > 0]
+        for _ in range(len(codes)):
+            tot = sum(weights[c] for c in live)
+            if not live or tot <= 0:
+                break
+            w = {c: (weights[c] / tot * target_total if c in live else 0.0) for c in codes}
+            drop = [c for c in live if capital * w[c] < price_of[c]]
+            if not drop:
+                break
+            # 가장 비싼(가장 못 사는) 종목부터 하나씩 제외
+            live.remove(max(drop, key=lambda c: price_of[c] / max(w[c], 1e-12)))
+
     invested = 0.0
     for r in rows:
-        r["weight"] = weights[r["code"]]
+        r["weight"] = w[r["code"]]
         qty = int(capital * r["weight"] // r["price"]) if r["price"] > 0 else 0
         r["qty"] = max(qty, 0)
         r["amount"] = r["qty"] * r["price"]
@@ -165,6 +195,10 @@ def build(
         "invested":       invested,
         "cash":           capital - invested,
         "weighting":      weighting,
+        "regime_adjust":  bool(regime_adjust),
+        "regime_floor":   float(floor),
+        "regime_vol":     regime_vol,
+        "exposure":       expo,
         "factor_weights": sr["weights"],
         "factor_ics":     sr["ics"],
         "n_ranked":       sr["n_ranked"],
