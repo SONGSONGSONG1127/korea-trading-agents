@@ -184,6 +184,11 @@ def research_prompt(ctx: dict) -> str:
         snap.append(f"- 최근 뉴스 요약: {str(ctx['news_summary'])[:300]}")
     if ctx.get("ret_pct") is not None:
         snap.append(f"- 현재 보유 중: 수익률 {ctx['ret_pct']:+.1f}% (손절/보유 판단이 핵심 질문)")
+    # 실적 추이·전망·수급 (리서치가 같은 숫자를 다시 찾느라 시간을 쓰지 않도록)
+    snap.extend(ctx.get("outlook_lines") or [])
+    if ctx.get("events"):
+        snap.append("- 내 시스템이 잡은 최근 5일 강한 이벤트 (제목 그대로 — 실제 내용과 주가 영향 확인 요청):")
+        snap.extend(f"    · {e}" for e in ctx["events"])
 
     return f"""당신은 20년 경력의 바이사이드 애널리스트입니다. {nat} {name}({code})에 대한 심층 리서치를 수행해 주세요. 웹 검색으로 최신 정보를 확인하고, 모든 수치에 기준일과 출처를 명시하세요.
 
@@ -204,4 +209,6 @@ def research_prompt(ctx: dict) -> str:
 - 모르면 모른다고 쓰고, 추정에는 '추정'을 명시할 것
 - 최근 6개월 내 정보를 우선할 것 (오래된 정보는 날짜를 밝힐 것)
 - 낙관과 비관을 같은 무게로 다루고, 내 시스템 점수와 다른 결론이 나오면 그 이유를 짚을 것
+- 스냅샷의 숫자는 검증 없이 받아쓰지 말고, 틀렸거나 오래된 값이면 지적할 것
+- 스냅샷에 없는 내년(다음 회계연도) 이익 전망과 업황 사이클의 정점·바닥 여부를 반드시 다룰 것
 - 마지막에 전체 내용을 10줄 요약으로 정리할 것"""

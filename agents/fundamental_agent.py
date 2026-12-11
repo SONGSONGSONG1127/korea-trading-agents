@@ -75,6 +75,15 @@ class FundamentalReport:
     quality_score:   int = 0   # 0~30
     income_score:    int = 0   # 0~20
 
+    # ── 이익 방향·전망 (outlook) ──────────────────────────────────────────
+    base_score:    int = 0      # 가감 전 점수 (밸류+품질+성장·수익)
+    direction_adj: int = 0      # −20~+12: 분기 추세·컨센서스
+    holder_adj:    int = 0      # 0~+5: 배당 증가 추세
+    trap:          bool = False # 과거 실적 착시 (이익 급감 중인 저PER)
+    earnings_severe: bool = False
+    outlook:       dict | None = None
+    industry:      str | None = None
+
     # ── 종합 ──────────────────────────────────────────────────────────────
     fund_score: int = 50
     fund_grade: str = "보통"
@@ -138,7 +147,26 @@ def _fetch_main(code: str) -> dict:
     }
     if data.get("stockName"):
         result["stock_name"] = str(data["stockName"])
+    # 전망·수급 보조 정보 (outlook 모듈이 재사용 — 추가 요청 없이)
+    cns = data.get("consensusInfo") or {}
+    result["extra"] = {
+        "target":   _v_raw(cns.get("priceTargetMean")),
+        "recomm":   _v_raw(cns.get("recommMean")),
+        "industry": data.get("industryCode"),
+        "close":    _v("lastClosePrice"),
+        "hi52":     _v("highPriceOf52Weeks"),
+        "cns_per":  _v("cnsPer"),
+        "reports":  [f"{r.get('bnm')} ({str(r.get('wdt'))[:8]}): {r.get('tit')}"
+                     for r in (data.get("researches") or [])[:4]],
+    }
     return result
+
+
+def _v_raw(raw) -> float | None:
+    if raw in (None, "", "N/A"):
+        return None
+    nums = re.findall(r"-?\d+\.?\d*", str(raw).replace(",", ""))
+    return float(nums[0]) if nums else None
 
 
 # ── 스코어링 ──────────────────────────────────────────────────────────────
@@ -433,7 +461,26 @@ def run(code: str, stock_name: str = "") -> FundamentalReport:
     report.valuation_score = v
     report.quality_score   = q
     report.income_score    = i
-    report.fund_score      = v + q + i
+    report.base_score      = v + q + i
+
+    # ── 이익 방향·전망 가감 (분기 추세 + 컨센서스 + 배당 추세) ──────────────
+    extra = data.get("extra") or {}
+    report.industry = str(extra.get("industry") or "") or None
+    try:
+        from . import outlook as _outlook
+        ol = _outlook.run(code, per=report.per, price=extra.get("close"),
+                          light=True, extra=extra)
+        report.outlook = ol
+        report.direction_adj = int(ol.get("direction", 0))
+        report.holder_adj = int(ol.get("holder", 0))
+        report.trap = bool(ol.get("trap"))
+        report.earnings_severe = bool(ol.get("severe"))
+    except Exception:
+        report.outlook = None
+
+    report.fund_score = max(0, min(100, report.base_score + report.direction_adj + report.holder_adj))
+    if report.trap:
+        report.fund_score = min(report.fund_score, 55)   # 착시 종목은 '우량' 등급 불가
     report.fund_grade      = _grade(report.fund_score)
 
     # ── 요약 문자열 ────────────────────────────────────────────────────────
@@ -462,10 +509,15 @@ def run(code: str, stock_name: str = "") -> FundamentalReport:
     dart_tag = " [DART]" if report.dart_available else ""
     report.summary = (
         f"펀더멘탈 {report.fund_score}점/{report.fund_grade}"
-        f" (밸류 {v}/50 · 품질 {q}/30 · 성장·수익 {i}/20)"
-        f" [{report.data_quality}]{dart_tag}. "
+        f" (밸류 {v}/50 · 품질 {q}/30 · 성장·수익 {i}/20"
+        + (f" · 이익 방향 {report.direction_adj:+d}" if report.direction_adj else "")
+        + (f" · 배당 추세 +{report.holder_adj}" if report.holder_adj else "")
+        + f") [{report.data_quality}]{dart_tag}. "
         + ", ".join(parts) + "."
     )
+    if report.outlook and report.outlook.get("flags"):
+        from . import outlook as _outlook
+        report.summary += " " + _outlook.one_line(report.outlook) + "."
     return report
 
 
@@ -474,6 +526,9 @@ def run(code: str, stock_name: str = "") -> FundamentalReport:
 def narrative(r: FundamentalReport) -> str:
     """재무제표 숫자를 사람 말로 풀어낸 2~5문장 해석."""
     s: list[str] = []
+    if getattr(r, "earnings_severe", False):
+        s.append("⚠️ 아래 해석은 작년 연간 실적 기준입니다 — 최근 분기에는 이익이 급감했으니 "
+                 "위의 분기 추이를 먼저 보세요.")
 
     # ① 벌이의 구조: 매출 성장 × 영업이익률 조합
     rg, om, og = r.revenue_growth, r.op_margin, r.op_profit_growth

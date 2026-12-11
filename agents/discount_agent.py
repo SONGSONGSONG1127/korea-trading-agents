@@ -22,6 +22,9 @@
   - 적자 (PER ≤ 0)                     → 1단계에서 제외
   - F-Score ≤ 3                        → 가치함정 위험
   - 기술점수 < -0.3                    → 하락 추세 지속 (낙하는 칼)
+  - 과거 실적 착시 (outlook.trap)      → 이익 급감·적자 전환 중인 저PER
+  - 업종 쏠림                          → 같은 업종 상위 3종목까지만
+할인점수에는 이익 방향(−20~+12)·배당 추세(0~+5) 가감이 더해진다.
 """
 from __future__ import annotations
 
@@ -33,7 +36,7 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from . import backtest, fundamental_agent, technical_agent
+from . import backtest, fundamental_agent, outlook, technical_agent
 
 HEADERS = technical_agent.HEADERS
 ProgressCb = Callable[[int, int, str], None] | None
@@ -117,6 +120,7 @@ def run(
     n_scan: int = 40,
     n_top: int = 20,
     progress: ProgressCb = None,
+    max_per_industry: int = 3,
 ) -> dict:
     """
     per_max : 1단계 저PER 컷 (페이지 PER 기준)
@@ -150,13 +154,23 @@ def run(
                 excluded.append({"name": cand["name"], "code": cand["code"],
                                  "reason": f"F-Score {rep.f_score}/9 — 재무 악화, 가치함정 위험"})
                 continue
+            if rep.trap:
+                why = "; ".join(d for lv, t, d in (rep.outlook or {}).get("flags", [])
+                                if lv == "danger" and t != "과거 실적 착시")[:160]
+                excluded.append({"name": cand["name"], "code": cand["code"],
+                                 "reason": f"과거 실적 착시 — {why or '이익 급감 중'}"})
+                continue
             if tech < -0.3:
                 excluded.append({"name": cand["name"], "code": cand["code"],
                                  "reason": f"기술점수 {tech * 100:+.0f} — 하락 추세 지속 중 (낙하는 칼)"})
                 continue
 
-            score = rep.valuation_score + rep.quality_score + margin
+            score = (rep.valuation_score + rep.quality_score + margin
+                     + rep.direction_adj + rep.holder_adj)
             rows.append({
+                "industry":      rep.industry,
+                "direction":     rep.direction_adj,
+                "outlook_line":  outlook.one_line(rep.outlook) if rep.outlook else "",
                 "code":          cand["code"],
                 "name":          cand["name"],
                 "score":         int(score),
@@ -184,6 +198,20 @@ def run(
         time.sleep(0.1)
 
     rows.sort(key=lambda r: -r["score"])
+    # 업종 쏠림 제한: 같은 업종은 점수 상위 max_per_industry개까지만
+    if max_per_industry and max_per_industry > 0:
+        seen: dict[str, int] = {}
+        kept = []
+        for r in rows:
+            ind = r.get("industry")
+            if ind:
+                seen[ind] = seen.get(ind, 0) + 1
+                if seen[ind] > max_per_industry:
+                    excluded.append({"name": r["name"], "code": r["code"],
+                                     "reason": f"업종 쏠림 제한 — 같은 업종 상위 {max_per_industry}종목 초과"})
+                    continue
+            kept.append(r)
+        rows = kept
     return {
         "rows":       rows[:n_top],
         "excluded":   excluded,

@@ -597,6 +597,38 @@ def render_fundamental(fund) -> None:
         unsafe_allow_html=True,
     )
 
+    # ── 이익 방향·전망 (분기 추세 + 컨센서스 + 배당 추세) ────────────────
+    _ol = getattr(fund, "outlook", None)
+    if _ol:
+        from agents import outlook as _outlook
+        _adj = getattr(fund, "direction_adj", 0) + getattr(fund, "holder_adj", 0)
+        _dang = [f for f in _ol.get("flags", []) if f[0] == "danger"]
+        _warn = [f for f in _ol.get("flags", []) if f[0] == "warn"]
+        _good = [f for f in _ol.get("flags", []) if f[0] == "good"]
+        if _dang:
+            st.error("🚨 **이익이 꺾이는 중** — " + " · ".join(f"**{t}**: {d}" for _, t, d in _dang))
+        if _warn:
+            st.warning("⚠️ " + " · ".join(f"**{t}**: {d}" for _, t, d in _warn))
+        if _good:
+            st.success("✅ " + " · ".join(f"**{t}**: {d}" for _, t, d in _good))
+        _bits = [f"이익 방향 **{fund.direction_adj:+d}점**", f"배당 추세 **+{fund.holder_adj}점**",
+                 f"가감 전 {fund.base_score}점 → 최종 {fund.fund_score}점"]
+        if getattr(fund, "trap", False):
+            _bits.append("착시 종목은 55점 상한")
+        _raw = _ol.get("raw") or {}
+        if _raw.get("target") and _ol.get("upside") is not None:
+            _bits.append(f"증권사 평균 목표가 {_raw['target']:,.0f}원 ({_ol['upside']:+.0%})")
+        st.caption(" · ".join(_bits))
+        _qr = _outlook.quarter_rows(_ol)
+        if _qr:
+            with st.expander("📊 분기 실적 추이와 다음 분기 전망 (네이버 금융 · 컨센서스)",
+                             expanded=bool(_dang)):
+                st.dataframe(pd.DataFrame(_qr), hide_index=True, use_container_width=True)
+                for _n in _ol.get("notes", []):
+                    st.caption("· " + _n)
+                st.caption("전망은 증권사 추정 평균이며 올해·다음 분기까지만 제공됩니다. "
+                           "내년 전망은 포함되지 않으므로 사이클 정점 여부는 심층리서치로 확인하세요.")
+
     # 주요 지표 칩
     chips = []
     if fund.per is not None:
@@ -698,6 +730,16 @@ def render_analysis(news, tech, fund, strat, comm=None):
         badges.append(f"🏳️ {f}")
     if news.veto:
         badges.append("🚫 강한 악재 공시 — 매수 의견 베토 발동")
+    if fund is not None and getattr(fund, "trap", False):
+        badges.append("🚨 과거 실적 착시 — 이익 급감 중 (PER·ROE를 액면 그대로 믿지 마세요)")
+    _gap = strat.score100 - strat.fund_score
+    if abs(_gap) >= 35:
+        badges.append(
+            "↔️ 단기·장기 신호 엇갈림 — "
+            + ("주가 흐름(단기)은 강한데 재무(장기)는 약함: 모멘텀이 꺾이면 받쳐줄 근거가 적음"
+               if _gap > 0 else
+               "재무(장기)는 양호한데 주가 흐름(단기)이 약함: 하락 원인을 먼저 확인")
+            + f" (기술 {strat.score100} vs 펀더멘탈 {strat.fund_score})")
     if badges:
         st.markdown(" · ".join(badges))
 
@@ -946,7 +988,15 @@ def render_analysis(news, tech, fund, strat, comm=None):
              "pbr": getattr(fund, "pbr", None) if fund else None,
              "roe": getattr(fund, "roe", None) if fund else None,
              "regime_trend": _krg.get("trend"), "regime_vol": _krg.get("vol_label"),
-             "news_summary": news.summary, "veto": news.veto}
+             "news_summary": news.summary, "veto": news.veto,
+             "events": [f"{it.date} [{it.kind}] {it.title} (감성 {it.sentiment:+.1f})"
+                        for it in (getattr(news, "events", None) or [])[:8]]}
+    if fund is not None and getattr(fund, "outlook", None):
+        from agents import outlook as _outlook
+        try:
+            _gctx["outlook_lines"] = _outlook.prompt_lines(_outlook.add_flow(fund.outlook))
+        except Exception:
+            pass
     from agents import gurus as _gu
     with st.expander("💬 투자 귀재들의 한줄평 — 6가지 관점으로 다시 보기"):
         _gcs = _gu.comments(_gctx)
@@ -1885,6 +1935,13 @@ elif mode == MODE_PORTFOLIO:
             elif _rvol:
                 st.caption(f"🌦️ 레짐 미반영 (현재 지수 변동성 {_rvol:.0%} — 반영 시 주식 "
                            f"{regime.exposure(_rvol):.0%})")
+            _ts = _reco.get("trap_skipped") or []
+            if _ts:
+                with st.expander(f"🚨 이익 급감·적자 전환으로 제외된 종목 {len(_ts)}개 (순위는 높았지만 뺐어요)"):
+                    for _t in _ts:
+                        st.markdown(f"- **{_t['name']}**({_t['code']}) — {_t['reason']}")
+                    st.caption("순위 팩터가 전부 주가 기반이라, 재무가 꺾이는 종목은 따로 걸러냅니다. "
+                               "올해·다음 분기 전망까지만 반영되며 내년 전망은 포함되지 않습니다.")
             if _fw:
                 _cs = _reco.get("corr_skipped") or []
                 st.caption(
@@ -2731,11 +2788,14 @@ elif mode == MODE_DISCOUNT:
                     "배당":      f"{r['div_yield']:.1f}%" if r["div_yield"] else "—",
                     "52주고점比": f"{r['discount52']:+.0%}",
                     "F-Score":   f"{r['f_score']}/9" if r["f_score"] is not None else "—",
+                    "이익 방향":  f"{r.get('direction', 0):+d}",
+                    "실적 신호":  r.get("outlook_line", ""),
                 })
             st.dataframe(pd.DataFrame(tbl), hide_index=True, use_container_width=True)
             st.caption(
-                "할인점수 = 밸류에이션(50) + 품질(30) + 안전마진(20) · "
-                "PER 옆 괄호 = 업종 대비 할인율 · F-Score — 는 DART 미확보"
+                "할인점수 = 밸류에이션(50) + 품질(30) + 안전마진(20) + 이익 방향(−20~+12) + 배당 추세(0~+5) · "
+                "PER 옆 괄호 = 업종 대비 할인율 · F-Score — 는 DART 미확보 · "
+                "이익 급감 종목과 같은 업종 4번째 이후 종목은 제외(아래 목록)"
             )
 
             # ── 종목별 상세 ───────────────────────────────────────────

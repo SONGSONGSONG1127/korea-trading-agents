@@ -180,7 +180,16 @@ def main() -> None:
 
     sc_text = screener_section(track_rows)
 
-    head = f"📈 *TradingAgents 브리핑* — {now.strftime('%m/%d %a')}"
+    # 보유 종목 점수·전망 스냅샷 (사후 검증용) + 실적 경고
+    try:
+        from agents import snapshot
+        snap_text = "\n".join(snapshot.record(dry=args.dry))
+    except Exception as e:
+        snap_text = f"(스냅샷 실패: {e})"
+    if snap_text:
+        pf_text = (pf_text + "\n" + snap_text).strip()
+
+    head =f"📈 *TradingAgents 브리핑* — {now.strftime('%m/%d %a')}"
     if n_alerts:
         head += f"\n⚠️ *신호 {n_alerts}건 발생 — 포트폴리오 확인 필요*"
     msg = "\n\n".join(x for x in [ft_text, head, rg_text, mb_text, pf_text, fund_text, nav_text, sc_text] if x.strip())

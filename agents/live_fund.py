@@ -207,6 +207,7 @@ def process_rebalances(dry: bool = False) -> list[str]:
         spent = 0.0
         n_new = max(0, n_stocks - len(keep_codes))
         entry_names = []
+        trap_names: list[str] = []
         # 레짐 반영 펀드: 신규 매수 한도 = 목표 주식 비중 × NAV − 유지 종목 평가액
         # (기존 보유분을 강제로 줄이지는 않음 — 신규 편입만 제한)
         buy_cap = avail
@@ -252,6 +253,13 @@ def process_rebalances(dry: bool = False) -> list[str]:
                     continue
                 if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
                     continue
+                if market != "US":
+                    # 이익 급감·적자 전환 종목은 신규 편입하지 않는다 (추천 생성기와 동일 규칙)
+                    from . import outlook as _outlook
+                    _sev, _why = _outlook.earnings_check(c)
+                    if _sev:
+                        trap_names.append(meta.get(c, {}).get("name", c))
+                        continue
                 name = meta.get(c, {}).get("name", c)
                 if dry:
                     entry_names.append(name)
@@ -285,6 +293,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
         lines.append(f"   편출: {', '.join(exit_names) or '없음 (전원 버퍼 내 유지)'}")
         if entry_names:
             lines.append(f"   편입: {', '.join(entry_names)}")
+        if trap_names:
+            lines.append(f"   이익 급감으로 편입 제외: {', '.join(trap_names[:5])}")
         if regime_note:
             lines.append(regime_note)
         if not dry and (proceeds or spent):

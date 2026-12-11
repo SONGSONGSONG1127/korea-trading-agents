@@ -101,6 +101,7 @@ def build(
     progress: ProgressCb = None,
     regime_adjust: bool = False,
     floor: float = 0.0,
+    trap_filter: bool = True,
 ) -> dict:
     """
     regime_adjust : True면 지수 변동성에 따라 주식 비중 축소 (나머지 현금)
@@ -119,7 +120,27 @@ def build(
         raise ValueError("랭킹 결과가 비어 있습니다. 잠시 후 다시 시도해 주세요.")
 
     # ── 2.5 상관 기반 분산 (B3): 같은 움직임 클러스터 최대 2종목 ─────────
-    picked, corr_skipped = _diversify(sr["rows"], data, n_stocks)
+    ranked = list(sr["rows"])
+    picked, corr_skipped = _diversify(ranked, data, n_stocks)
+
+    # ── 2.6 이익 점검 (KR): 이익 급감·적자 전환 종목은 빼고 다음 순위로 ──
+    # 랭킹 팩터가 전부 가격 기반이라 재무가 꺾이는 종목도 모멘텀만으로 들어오던 문제 보완.
+    trap_skipped: list[dict] = []
+    if trap_filter and market != "US":
+        from . import outlook
+        for _ in range(4):
+            bad = []
+            for r in picked:
+                severe, why = outlook.earnings_check(r["code"])
+                if severe:
+                    bad.append(r["code"])
+                    trap_skipped.append({"code": r["code"],
+                                         "name": meta.get(r["code"], {}).get("name", r["code"]),
+                                         "reason": why})
+            if not bad:
+                break
+            ranked = [r for r in ranked if r["code"] not in bad]
+            picked, corr_skipped = _diversify(ranked, data, n_stocks)
 
     rows: list[dict] = []
     for r in picked:
@@ -203,5 +224,6 @@ def build(
         "factor_ics":     sr["ics"],
         "n_ranked":       sr["n_ranked"],
         "corr_skipped":   corr_skipped,
+        "trap_skipped":   trap_skipped,
         "run_date":       str(pd.Timestamp.now().date()),
     }
