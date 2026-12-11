@@ -106,6 +106,7 @@ class NewsReport:
     veto: bool = False          # 강한 악재 베토
     summary: str = ""
     error: str | None = None
+    ai_used: bool = False       # 뉴스 감성을 AI가 분류했는지 (False면 단어 사전)
 
 
 # ── 수집 ────────────────────────────────────────────────────────────────
@@ -254,7 +255,7 @@ def cluster_items(items: list[NewsItem], threshold: float = 0.6) -> list[NewsIte
 
 # ── 메인 ────────────────────────────────────────────────────────────────
 
-def run(code: str, news_pages: int = 3) -> NewsReport:
+def run(code: str, news_pages: int = 3, use_llm: bool = True) -> NewsReport:
     code = re.sub(r"\D", "", code).zfill(6)
     report = NewsReport(stock_name=fetch_stock_name(code), code=code)
 
@@ -283,6 +284,23 @@ def run(code: str, news_pages: int = 3) -> NewsReport:
 
     for it in raw:
         score_item(it)
+
+    # AI 분류 (키가 있을 때만): 뉴스 제목은 문맥을 읽는 AI 점수로 교체.
+    # 공시는 제목이 정형화되어 있어 규칙이 더 믿을 만하므로 그대로 둔다.
+    # 실패하면 위의 단어 사전 점수가 그대로 남는다.
+    if use_llm:
+        try:
+            from . import llm
+            idx = [i for i, it in enumerate(raw) if it.kind != "공시"]
+            res = llm.news_sentiment(report.stock_name, [raw[i].title for i in idx])
+            if res:
+                for n, i in enumerate(idx):
+                    if n in res:
+                        raw[i].sentiment, why = res[n]
+                        raw[i].matched = f"AI: {why}" if why else "AI"
+                report.ai_used = len(res) >= max(1, len(idx) // 2)
+        except Exception:
+            pass
     report.raw_count = len(raw)
     report.items = cluster_items(raw)
 
@@ -312,5 +330,6 @@ def run(code: str, news_pages: int = 3) -> NewsReport:
         f"긍정 {pos} / 부정 {neg} / 중립 {neu}, 시간 감쇠 반영 감성 {report.score:+.2f} ({mood})."
         + (f" ⚠️ 최근 5일 내 강한 이벤트 {len(report.events)}건." if report.events else "")
         + (" 🚫 강한 악재로 매수 의견 베토." if report.veto else "")
+        + (" (AI 분류)" if report.ai_used else "")
     )
     return report

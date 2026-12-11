@@ -124,7 +124,8 @@ def stage2(cands: list[Candidate], full_top: int = 10, progress: ProgressCb = No
         if progress:
             progress(i, len(top), f"{cand.name}({cand.code})")
         try:
-            cand.news = news_agent.run(cand.code, news_pages=2)
+            # 스크리너는 여러 종목을 돌므로 AI 무료 한도를 아끼려 단어 사전만 사용
+            cand.news = news_agent.run(cand.code, news_pages=2, use_llm=False)
             cand.tech = technical_agent.run(cand.code, df=cand.df, regime=regime)
             try:
                 cand.fund = fundamental_agent.run(cand.code, stock_name=cand.name)

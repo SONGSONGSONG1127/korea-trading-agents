@@ -997,6 +997,60 @@ def render_analysis(news, tech, fund, strat, comm=None):
             _gctx["outlook_lines"] = _outlook.prompt_lines(_outlook.add_flow(fund.outlook))
         except Exception:
             pass
+    # ── 🤖 AI 간이 브리핑 (Gemini — 읽기 전용, 숫자는 시스템 자료만 인용) ──
+    from agents import llm as _llm
+    if _llm._cred("GEMINI_API_KEY"):
+        ss.setdefault("ai_brief", {})
+        _bk = f"{news.code}|{pd.Timestamp.now().date()}"
+        # 접이식(expander)은 버튼 재실행 후 접힌 채 남아 결과가 안 보여서 상자로 표시
+        with st.container(border=True):
+            st.markdown("#### 🤖 AI 브리핑")
+            st.caption("AI는 이 화면의 자료(점수·재무·분기 실적·전망·수급·뉴스 제목)만 읽고 정리합니다. "
+                       "웹 검색은 하지 않으며, 계좌·보유 정보는 보내지 않습니다. 생성에 30초~1분 걸려요.")
+            if st.button("🤖 AI 브리핑 생성", key=f"ai_brief_btn_{news.code}"):
+                _facts = [f"현재가 {tech.price:,.0f}원, 기술 점수 {strat.score100}/100, "
+                          f"펀더멘탈 {strat.fund_score}/100, 합산 {strat.combined_score}/100",
+                          f"시장 레짐: {_krg.get('trend', '?')}, 변동성 {_krg.get('vol_label', '?')}"]
+                if fund is not None and not fund.error:
+                    _facts.append(fund.summary)
+                _facts += _gctx.get("outlook_lines") or []
+                with st.spinner("AI가 자료를 읽는 중..."):
+                    _br = _llm.brief(news.stock_name, news.code, _facts,
+                                     [f"{it.date} [{it.kind}] {it.title}" for it in news.items[:60]])
+                if _br:
+                    ss.ai_brief[_bk] = _br
+                else:
+                    st.warning(_llm.last_error or "AI 응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
+            _br = ss.ai_brief.get(_bk)
+            if _br:
+                st.markdown(f"**{_br.get('one_line', '')}**")
+                ab1, ab2 = st.columns(2)
+                with ab1:
+                    st.markdown("**📈 강세 근거**")
+                    for x in _br.get("bull", [])[:3]:
+                        st.markdown(f"- {x}")
+                with ab2:
+                    st.markdown("**📉 약세 근거**")
+                    for x in _br.get("bear", [])[:3]:
+                        st.markdown(f"- {x}")
+                if _br.get("events"):
+                    st.markdown("**🗞️ 최근 무슨 일이 있었나**")
+                    for x in _br["events"][:4]:
+                        st.markdown(f"- {x}")
+                if _br.get("unknowns"):
+                    st.markdown("**❓ 이 자료만으로는 알 수 없는 것**")
+                    for x in _br["unknowns"][:3]:
+                        st.markdown(f"- {x}")
+                if _br.get("need_research"):
+                    st.info(f"🔎 **심층리서치 권장** — {_br.get('research_reason', '')} "
+                            "(아래 프롬프트를 복사해 Claude/Gemini 딥리서치에 붙여넣으세요)")
+                else:
+                    st.caption(f"심층리서치 필요성 낮음 — {_br.get('research_reason', '')}")
+                if _br.get("unverified"):
+                    st.warning("⚠️ AI가 자료에 없는 숫자를 썼을 수 있습니다: "
+                               + ", ".join(_br["unverified"]) + " — 이 숫자는 믿지 말고 확인하세요.")
+                st.caption(f"모델 {_br.get('model', '')} · AI 요약은 틀릴 수 있으며 투자 권유가 아닙니다.")
+
     from agents import gurus as _gu
     with st.expander("💬 투자 귀재들의 한줄평 — 6가지 관점으로 다시 보기"):
         _gcs = _gu.comments(_gctx)
