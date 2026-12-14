@@ -208,3 +208,179 @@ def brief(name: str, code: str, facts: list[str], headlines: list[str]) -> dict 
     res["unverified"] = sorted(_nums(out_text) - _nums(src) - _nums(f"{name} {code}"))[:8]
     res["model"] = _model("smart")
     return res
+
+
+# ── 추천 포트폴리오 점검 ─────────────────────────────────────────────────
+# 종목 선정·비중은 규칙이 한다. AI는 최종 후보의 뉴스·공시 제목을 읽고
+#   (1) 치명 이슈가 있으면 '제외' 의견 + 근거 제목 인용  (2) 편입 사유·주의점 한 줄
+# 만 낸다. 근거 제목이 실제 수집된 제목과 일치하지 않으면 제외 의견은 무효(주의로 강등).
+
+_PF_CACHE_FILE = _CACHE_FILE.parent / "llm_portfolio.json"
+_pf_cache: dict | None = None
+
+_PF_SYS = (
+    "너는 펀드의 리스크 점검 담당자다. 종목 선정은 이미 끝났고, 너는 뉴스·공시 제목을 읽어 "
+    "치명적 문제가 있는 종목만 걸러낸다. 주어진 자료만 근거로 쓰고, 자료에 없는 사실·숫자를 만들지 않는다. "
+    "확실하지 않으면 제외하지 않는다. 한국어로 쉽게 쓴다. JSON만 출력한다."
+)
+_PF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+    "code": {"type": "STRING"},
+    "verdict": {"type": "STRING", "enum": ["ok", "caution", "exclude"]},
+    "risk": {"type": "STRING"},
+    "evidence": {"type": "STRING"},
+    "why": {"type": "STRING"},
+    "watch": {"type": "STRING"},
+}, "required": ["code", "verdict", "risk", "evidence", "why", "watch"]}}
+
+
+def _pf_load() -> dict:
+    global _pf_cache
+    if _pf_cache is None:
+        try:
+            _pf_cache = json.loads(_PF_CACHE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            _pf_cache = {}
+    return _pf_cache
+
+
+def _pf_save() -> None:
+    try:
+        c = _pf_load()
+        if len(c) > 1500:
+            for k in list(c)[: len(c) - 1000]:
+                c.pop(k, None)
+        _PF_CACHE_FILE.parent.mkdir(exist_ok=True)
+        _PF_CACHE_FILE.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _norm_title(t: str) -> str:
+    return re.sub(r"[\s\W_]+", "", str(t)).lower()
+
+
+def _evidence_ok(evidence: str, headlines: list[str]) -> bool:
+    """AI가 인용한 근거 제목이 실제 수집된 제목에 있는지 (공백·기호 무시, 부분 일치 허용)."""
+    e = _norm_title(evidence)
+    if len(e) < 6:
+        return False
+    return any(e in _norm_title(h) or (len(_norm_title(h)) >= 8 and _norm_title(h) in e)
+               for h in headlines)
+
+
+def portfolio_review(stocks: list[dict], day: str = "") -> dict[str, dict] | None:
+    """추천 후보 점검.
+    stocks: [{"code", "name", "facts": [str], "headlines": [str]}]
+    반환  : {code: {"verdict": ok|caution|exclude, "risk", "evidence", "why", "watch"}}
+            (당일·제목 묶음 단위 캐시 — 같은 날 다시 돌려도 결과가 같다). AI 불가 시 None."""
+    if not stocks or not _cred("GEMINI_API_KEY"):
+        return None
+    cache = _pf_load()
+    keys = {s["code"]: hashlib.md5(
+        (f"{day}|{s['code']}|" + "|".join(s.get("headlines") or [])).encode("utf-8")).hexdigest()
+        for s in stocks}
+    out: dict[str, dict] = {}
+    todo = []
+    for s in stocks:
+        hit = cache.get(keys[s["code"]])
+        if isinstance(hit, dict):
+            out[s["code"]] = hit
+        else:
+            todo.append(s)
+    if todo:
+        if not available():
+            return out or None
+        blocks = []
+        for s in todo:
+            hl = s.get("headlines") or []
+            blocks.append(
+                f"### {s['name']} (code: {s['code']})\n"
+                + "\n".join(f"· {f}" for f in s.get("facts") or [])
+                + "\n[최근 뉴스·공시 제목]\n"
+                + ("\n".join(f"- {h}" for h in hl[:18]) if hl else "- (수집된 제목 없음)")
+            )
+        prompt = (
+            "아래는 규칙 기반 랭킹으로 뽑힌 추천 포트폴리오 후보다. 종목마다 평가하라.\n\n"
+            "[verdict 기준]\n"
+            "- exclude: 제목에 다음과 같은 '확정된 치명 이슈'가 명시된 경우에만 — 횡령·배임, 분식회계, "
+            "감사의견 거절·한정, 거래정지, 관리종목·상장폐지 사유, 대규모 유상증자·전환사채 발행, "
+            "감자, 부도·회생절차, 대형 제재·소송 패소 확정, 주력 사업 중단.\n"
+            "- caution: 실적 부진·목표가 하향·소송 제기·수급 악화·규제 우려 등 악재가 있으나 치명적이지 않은 경우.\n"
+            "- ok: 특별한 악재가 보이지 않는 경우.\n"
+            "주가 급락·차익실현·단순 우려·루머·다른 회사 이야기만으로는 exclude 하지 않는다. "
+            "제목이 없으면 ok.\n\n"
+            "[각 항목]\n"
+            "- evidence: exclude·caution의 근거가 된 제목 하나를 위 목록에서 '글자 그대로' 복사. ok면 빈 문자열.\n"
+            "- risk: 그 이슈가 무엇인지 한 문장. ok면 빈 문자열.\n"
+            "- why: 이 종목이 지금 포트폴리오에 들어온 이유를 자료(순위·점수·제목)만으로 한 문장.\n"
+            "- watch: 보유한다면 앞으로 지켜볼 것 한 문장.\n"
+            "숫자는 자료에 있는 것만 그대로 쓰고, 없으면 말로 표현하라. 모든 종목에 대해 code를 그대로 넣어 답하라.\n\n"
+            + "\n\n".join(blocks)
+        )
+        res = _call(prompt, _PF_SYS, _PF_SCHEMA, kind="smart", timeout=120)
+        if isinstance(res, list):
+            by_code = {s["code"]: s for s in todo}
+            for row in res:
+                try:
+                    code = str(row["code"]).strip()
+                    s = by_code[code]
+                    v = str(row.get("verdict", "ok"))
+                    if v not in ("ok", "caution", "exclude"):
+                        v = "ok"
+                    ev = str(row.get("evidence", "")).strip()
+                    verified = _evidence_ok(ev, s.get("headlines") or [])
+                    if v == "exclude" and not verified:
+                        v = "caution"            # 근거 제목이 실제로 없으면 빼지 않는다
+                    src = "\n".join((s.get("facts") or []) + (s.get("headlines") or []))
+                    txt = " ".join(str(row.get(k, "")) for k in ("risk", "why", "watch"))
+                    item = {
+                        "verdict": v,
+                        "risk": str(row.get("risk", ""))[:160],
+                        "evidence": ev[:160] if verified else "",
+                        "why": str(row.get("why", ""))[:160],
+                        "watch": str(row.get("watch", ""))[:160],
+                        "unverified": sorted(_nums(txt) - _nums(src)
+                                             - _nums(f"{s['name']} {code}"))[:5],
+                    }
+                except Exception:
+                    continue
+                out[code] = item
+                cache[keys[code]] = item
+            _pf_save()
+    return out or None
+
+
+_PFSUM_SCHEMA = {"type": "OBJECT", "properties": {
+    "summary": {"type": "STRING"},
+    "common_risk": {"type": "STRING"},
+}, "required": ["summary", "common_risk"]}
+
+
+def portfolio_summary(lines: list[str], context: list[str], day: str = "") -> dict | None:
+    """포트폴리오 총평. lines: 종목별 한 줄(이름·비중·점검 결과), context: 레짐 등 시스템 사실."""
+    if not lines or not _cred("GEMINI_API_KEY"):
+        return None
+    cache = _pf_load()
+    key = "sum|" + hashlib.md5((day + "|" + "|".join(lines + context)).encode("utf-8")).hexdigest()
+    if isinstance(cache.get(key), dict):
+        return cache[key]
+    if not available():
+        return None
+    prompt = (
+        "아래는 오늘 구성된 추천 포트폴리오다.\n\n[시스템 사실]\n" + "\n".join(f"· {c}" for c in context)
+        + "\n\n[편입 종목]\n" + "\n".join(f"- {x}" for x in lines)
+        + "\n\n[작성]\n"
+        "- summary: 이 포트폴리오의 성격(어떤 업종·성향에 기울어 있는지)과 지금 시장 상황에서의 의미를 3문장 이내로.\n"
+        "- common_risk: 여러 종목이 함께 흔들릴 수 있는 공통 위험 한 문장. 없으면 '뚜렷한 공통 위험 없음'.\n"
+        "자료에 없는 숫자·전망은 쓰지 않는다. 매수·매도를 권하지 않는다."
+    )
+    res = _call(prompt, _PF_SYS, _PFSUM_SCHEMA, kind="fast", timeout=60)
+    if not isinstance(res, dict):
+        return None
+    src = "\n".join(lines + context)
+    out = {"summary": str(res.get("summary", ""))[:500],
+           "common_risk": str(res.get("common_risk", ""))[:200]}
+    out["unverified"] = sorted(_nums(out["summary"] + out["common_risk"]) - _nums(src))[:5]
+    cache[key] = out
+    _pf_save()
+    return out
