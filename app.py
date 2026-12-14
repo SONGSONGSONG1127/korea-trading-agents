@@ -1932,7 +1932,7 @@ elif mode == MODE_PORTFOLIO:
                  "샤프 0.66 → 0.79. 대가: 수익 약 −8%p (변동성 큰 상승장에서도 비중을 줄임).",
         )
         reco_floor = rg2.selectbox(
-            "최소 주식 비중", [0.0, 0.25, 0.4, 0.6], index=0, key="reco_floor",
+            "최소 주식 비중", [0.0, 0.25, 0.4, 0.6, 0.7, 0.75], index=0, key="reco_floor",
             format_func=lambda v: "하한 없음 (공식 그대로)" if v == 0 else f"{v:.0%}",
             disabled=not reco_regime,
             help="하한을 두면 반등을 덜 놓치지만 폭락 방어력은 약해집니다. 백테스트는 '하한 없음' 기준.",
