@@ -1937,6 +1937,18 @@ elif mode == MODE_PORTFOLIO:
             disabled=not reco_regime,
             help="하한을 두면 반등을 덜 놓치지만 폭락 방어력은 약해집니다. 백테스트는 '하한 없음' 기준.",
         )
+        from agents import llm as _rllm
+        _has_ai = bool(_rllm._cred("GEMINI_API_KEY"))
+        reco_news = st.checkbox(
+            "📰 뉴스·공시 점검 — 치명 이슈 종목은 빼고 다음 순위로 채움"
+            + (" (🤖 AI 사용)" if _has_ai else " (AI 키 없음 — 공시 규칙만)"),
+            value=True, key="reco_news", disabled=_rmkt == "US",
+            help="선정·비중은 규칙이 그대로 하고, 최종 후보의 최근 2주 뉴스·공시 제목만 읽습니다. "
+                 "횡령·거래정지·대규모 증자 같은 확정된 치명 이슈만 제외하며(최대 종목 수의 1/3), "
+                 "AI가 인용한 근거 제목이 실제 수집된 제목과 다르면 제외하지 않습니다. "
+                 "가벼운 악재는 빼지 않고 ⚠️ 표시만 합니다. 생성 시간이 20~40초 늘어납니다. "
+                 "미장은 뉴스 수집원이 없어 아직 지원하지 않습니다.",
+        )
         if st.button("🔮 추천 포트폴리오 생성", type="primary", key="reco_btn",
                      disabled=reco_cap <= 0):
             with st.status("스크리너 실행 중... (30~60초)", expanded=True) as _rs:
@@ -1947,6 +1959,7 @@ elif mode == MODE_PORTFOLIO:
                         weighting={v: k for k, v in fund_agent.WEIGHT_LABELS.items()}[reco_w_label],
                         capital=float(reco_cap),
                         regime_adjust=bool(reco_regime), floor=float(reco_floor),
+                        news_check=bool(reco_news),
                         progress=lambda i, t, n: _rbar.progress(i / t, text=f"{i}/{t} — {n}"),
                     )
                     _rs.update(label="✅ 추천 생성 완료", state="complete", expanded=False)
@@ -1957,6 +1970,8 @@ elif mode == MODE_PORTFOLIO:
         _reco = ss.get("reco")
         if _reco and _reco["market"] == _rmkt:
             _rfmt = (lambda v: f"${v:,.2f}") if _rmkt == "US" else (lambda v: f"{v:,.0f}원")
+            _rai = _reco.get("ai") or {}
+            _vicon = {"ok": "✅", "caution": "⚠️"}
             reco_tbl = [{
                 "종목":   f"{r['name']}({r['code']})",
                 "섹터":   us_data.sector_kr(r["sector"]) if r["sector"] else "—",
@@ -1965,8 +1980,49 @@ elif mode == MODE_PORTFOLIO:
                 "현재가": _rfmt(r["price"]),
                 "수량":   r["qty"],
                 "금액":   _rfmt(r["amount"]),
+                **({"AI 점검": _vicon.get((r.get("ai") or {}).get("verdict"), "—")}
+                   if _rai.get("used") else {}),
             } for r in _reco["rows"]]
             st.dataframe(pd.DataFrame(reco_tbl), hide_index=True, use_container_width=True)
+            # ── 🤖 뉴스·공시 점검 결과 ──────────────────────────────────────
+            _rex_list = _rai.get("excluded") or []
+            if _rex_list:
+                with st.expander(f"🚫 뉴스·공시 점검으로 제외된 종목 {len(_rex_list)}개 "
+                                 "(순위는 높았지만 뺐어요)", expanded=True):
+                    for _x in _rex_list:
+                        st.markdown(
+                            f"- **{_x['name']}**({_x['code']}) · {_x['by']} 판정 — {_x['reason']}"
+                            + (f"  \n  근거 제목: “{_x['evidence']}”" if _x.get("evidence") else ""))
+                    st.caption("제외가 과하다고 생각되면 '뉴스·공시 점검'을 끄고 다시 생성하세요.")
+            if _rai.get("used"):
+                _sum = _rai.get("summary") or {}
+                with st.container(border=True):
+                    st.markdown("#### 🤖 AI 점검")
+                    if _sum.get("summary"):
+                        st.markdown(_sum["summary"])
+                        if _sum.get("common_risk"):
+                            st.markdown(f"**공통 위험** — {_sum['common_risk']}")
+                    _nwarn = sum(1 for r in _reco["rows"]
+                                 if (r.get("ai") or {}).get("verdict") == "caution")
+                    with st.expander(f"종목별 편입 사유·주의점 (⚠️ 주의 {_nwarn}개)",
+                                     expanded=_nwarn > 0):
+                        for r in _reco["rows"]:
+                            _a = r.get("ai")
+                            if not _a:
+                                st.markdown(f"**{r['name']}** — 점검 결과 없음")
+                                continue
+                            st.markdown(
+                                f"{_vicon.get(_a['verdict'], '—')} **{r['name']}** — {_a.get('why', '')}"
+                                + (f"  \n  ⚠️ {_a['risk']}" if _a.get("risk") else "")
+                                + (f" (근거: “{_a['evidence']}”)" if _a.get("evidence") else "")
+                                + (f"  \n  👀 {_a['watch']}" if _a.get("watch") else "")
+                                + (f"  \n  ❔ 자료에 없던 숫자: {', '.join(_a['unverified'])}"
+                                   if _a.get("unverified") else ""))
+                    st.caption("AI는 최근 2주 뉴스·공시 '제목'만 읽습니다. 웹 검색·본문 열람은 하지 않으며 "
+                               "계좌·투자금 정보는 보내지 않습니다. 종목 선정·비중·수량은 규칙 계산 그대로입니다.")
+            elif _rai.get("checked"):
+                st.caption("📰 공시 규칙 점검만 적용됨"
+                           + (f" — {_rai['error']}" if _rai.get("error") else " (AI 키 없음)"))
             _fw = _reco.get("factor_weights", {})
             _fic = _reco.get("factor_ics", {})
             _fnames = {"tech": "기술점수", "lowvol": "저변동성", "resmom": "잔차모멘텀"}
