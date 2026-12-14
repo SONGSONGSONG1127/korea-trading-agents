@@ -66,6 +66,10 @@ def _diversify(ranked: list[dict], data: dict, n_stocks: int) -> tuple[list[dict
     return picked, skipped
 
 
+def _f(v) -> str:
+    return f"{float(v):+.2f}" if v is not None and pd.notna(v) else "—"
+
+
 def load_market_data(market: str = "KR", progress: ProgressCb = None
                      ) -> tuple[dict, pd.DataFrame, dict]:
     """팩터 계산용 유니버스 가격 데이터 + 벤치마크 + 메타. (추천·라이브펀드 공용)"""
@@ -102,6 +106,7 @@ def build(
     regime_adjust: bool = False,
     floor: float = 0.0,
     trap_filter: bool = True,
+    news_check: bool = True,
 ) -> dict:
     """
     regime_adjust : True면 지수 변동성에 따라 주식 비중 축소 (나머지 현금)
@@ -110,6 +115,7 @@ def build(
     n_stocks  : 편입 종목 수
     weighting : "equal" | "inv_vol" | "score" (score = 멀티팩터 컴포지트 비례)
     capital   : 투자금 (KR: 원, US: 달러)
+    news_check: True면 최종 후보의 뉴스·공시를 점검 (KR). 공시 베토는 규칙, 뉴스 문맥은 AI(키 있을 때).
     """
     # ── 1. 데이터 로드 (팩터 계산에 550거래일 이상 필요) ─────────────────
     data, bench, meta = load_market_data(market, progress=progress)
@@ -119,28 +125,103 @@ def build(
     if not sr["rows"]:
         raise ValueError("랭킹 결과가 비어 있습니다. 잠시 후 다시 시도해 주세요.")
 
-    # ── 2.5 상관 기반 분산 (B3): 같은 움직임 클러스터 최대 2종목 ─────────
+    # ── 2.5 상관 기반 분산 (B3) + 2.6 이익 점검 (KR) ────────────────────
+    # 이익 급감·적자 전환 종목은 빼고 다음 순위로 채운다. 랭킹 팩터가 전부 가격 기반이라
+    # 재무가 꺾이는 종목도 모멘텀만으로 들어오던 문제 보완.
     ranked = list(sr["rows"])
-    picked, corr_skipped = _diversify(ranked, data, n_stocks)
-
-    # ── 2.6 이익 점검 (KR): 이익 급감·적자 전환 종목은 빼고 다음 순위로 ──
-    # 랭킹 팩터가 전부 가격 기반이라 재무가 꺾이는 종목도 모멘텀만으로 들어오던 문제 보완.
     trap_skipped: list[dict] = []
-    if trap_filter and market != "US":
-        from . import outlook
-        for _ in range(4):
-            bad = []
-            for r in picked:
-                severe, why = outlook.earnings_check(r["code"])
-                if severe:
-                    bad.append(r["code"])
-                    trap_skipped.append({"code": r["code"],
-                                         "name": meta.get(r["code"], {}).get("name", r["code"]),
-                                         "reason": why})
-            if not bad:
+
+    def _select() -> tuple[list[dict], list[str]]:
+        nonlocal ranked
+        picked, corr_skipped = _diversify(ranked, data, n_stocks)
+        if trap_filter and market != "US":
+            from . import outlook
+            for _ in range(4):
+                bad = []
+                for r in picked:
+                    severe, why = outlook.earnings_check(r["code"])
+                    if severe:
+                        bad.append(r["code"])
+                        trap_skipped.append({"code": r["code"],
+                                             "name": meta.get(r["code"], {}).get("name", r["code"]),
+                                             "reason": why})
+                if not bad:
+                    break
+                ranked = [r for r in ranked if r["code"] not in bad]
+                picked, corr_skipped = _diversify(ranked, data, n_stocks)
+        return picked, corr_skipped
+
+    picked, corr_skipped = _select()
+
+    # ── 2.7 뉴스·공시 점검 (KR): 치명 이슈 종목은 빼고 다음 순위로 ───────
+    # 선정은 규칙이 하고, 여기서는 '읽기'만 한다. 공시 베토는 규칙, 뉴스 문맥은 AI.
+    # AI 키가 없거나 실패하면 공시 베토만 적용되고 나머지는 그대로다.
+    ai_info: dict = {"used": False, "excluded": [], "notes": {}, "error": "", "checked": False}
+    if news_check and market != "US":
+        from . import llm, news_agent
+        rank_of = {r["code"]: i + 1 for i, r in enumerate(sr["rows"])}
+        news_of: dict[str, list[str]] = {}
+        max_excl = max(2, n_stocks // 3)       # 과잉 제외 방지 상한
+        today = str(pd.Timestamp.now().date())
+        for rnd in range(4):
+            removed: list[str] = []
+            for i, r in enumerate(picked, 1):
+                code = r["code"]
+                if code in news_of:
+                    continue
+                name = meta.get(code, {}).get("name", code)
+                if progress:
+                    progress(i, len(picked), f"뉴스·공시 점검 — {name}")
+                try:
+                    rep = news_agent.run(code, news_pages=1, use_llm=False)
+                except Exception:
+                    news_of[code] = []
+                    continue
+                items = [it for it in rep.items if it.age_days <= 14]
+                news_of[code] = [f"{it.date[:10]} [{it.kind}] {it.title}" for it in items[:18]]
+                ai_info["checked"] = True
+                if rep.veto and len(ai_info["excluded"]) + len(removed) < max_excl:
+                    ev = next((it for it in rep.events if it.kind == "공시"), None)
+                    ai_info["excluded"].append({
+                        "code": code, "name": name, "by": "공시",
+                        "reason": f"강한 악재 공시 ({ev.matched})" if ev and ev.matched else "강한 악재 공시",
+                        "evidence": ev.title if ev else ""})
+                    removed.append(code)
+            cur = [r for r in picked if r["code"] not in removed]
+            todo = [r for r in cur if r["code"] not in ai_info["notes"]]
+            if todo:
+                res = llm.portfolio_review([{
+                    "code": r["code"],
+                    "name": meta.get(r["code"], {}).get("name", r["code"]),
+                    "facts": [f"멀티팩터 순위 {rank_of.get(r['code'], '?')}위 / {sr['n_ranked']}종목 중",
+                              f"종합점수 {float(r['composite']):+.2f} (기술 {_f(r['tech'])}, "
+                              f"저변동성 {_f(r['lowvol'])}, 잔차모멘텀 {_f(r['resmom'])})"],
+                    "headlines": news_of.get(r["code"], []),
+                } for r in todo], day=today)
+                if res:
+                    ai_info["used"] = True
+                    for r in todo:
+                        v = res.get(r["code"])
+                        if not v:
+                            continue
+                        can_drop = (rnd < 2 and
+                                    len(ai_info["excluded"]) + len(removed) < max_excl)
+                        if v["verdict"] == "exclude" and can_drop:
+                            ai_info["excluded"].append({
+                                "code": r["code"], "by": "AI",
+                                "name": meta.get(r["code"], {}).get("name", r["code"]),
+                                "reason": v["risk"], "evidence": v["evidence"]})
+                            removed.append(r["code"])
+                        else:
+                            if v["verdict"] == "exclude":   # 상한·마지막 회차 → 빼지 않고 경고로
+                                v = {**v, "verdict": "caution"}
+                            ai_info["notes"][r["code"]] = v
+                else:
+                    ai_info["error"] = llm.last_error
+            if not removed:
                 break
-            ranked = [r for r in ranked if r["code"] not in bad]
-            picked, corr_skipped = _diversify(ranked, data, n_stocks)
+            ranked = [r for r in ranked if r["code"] not in removed]
+            picked, corr_skipped = _select()
 
     rows: list[dict] = []
     for r in picked:
@@ -166,6 +247,7 @@ def build(
             "price":   float(r["close"]),
             "sigma":   (-r["lowvol"]) if r["lowvol"] is not None else None,
             "atr_pct": atr_pct,
+            "ai":      ai_info["notes"].get(r["code"]),
         })
 
     # ── 3. 비중 배분 → 수량 산출 ──────────────────────────────────────────
@@ -209,7 +291,31 @@ def build(
         r["amount"] = r["qty"] * r["price"]
         invested += r["amount"]
 
+    # ── 4. AI 총평 (점검이 실제로 이뤄졌을 때만) ─────────────────────────
+    ai_summary = None
+    if ai_info["used"]:
+        try:
+            from . import llm
+            _vk = {"ok": "특이 악재 없음", "caution": "주의"}
+            lines = []
+            for r in rows:
+                if r["qty"] <= 0:
+                    continue
+                a = r.get("ai") or {}
+                lines.append(f"{r['name']} — 비중 {r['weight']:.0%}, "
+                             f"{_vk.get(a.get('verdict'), '점검 안 됨')}"
+                             + (f": {a['risk']}" if a.get("risk") else ""))
+            ctx = [f"주식 비중 {expo:.0%}, 현금 {1 - expo:.0%}"]
+            if regime_vol:
+                ctx.append(f"지수 20일 변동성(연율) {regime_vol:.0%}")
+            ai_summary = llm.portfolio_summary(lines, ctx, day=str(pd.Timestamp.now().date()))
+        except Exception:
+            ai_summary = None
+    ai_info.pop("notes", None)
+    ai_info["summary"] = ai_summary
+
     return {
+        "ai":             ai_info,
         "market":         market,
         "rows":           rows,
         "capital":        capital,
