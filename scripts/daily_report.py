@@ -134,15 +134,51 @@ def save_track(track_rows: list) -> bool:
         return False
 
 
+RUN_SHEET = "_브리핑기록"
+RUN_HEADER = ["날짜", "시각", "경보수"]
+
+
+def _run_ws():
+    import gspread
+    from agents.portfolio_agent import _spreadsheet
+    sh = _spreadsheet()
+    try:
+        return sh.worksheet(RUN_SHEET)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=RUN_SHEET, rows=1000, cols=4)
+        ws.update(values=[RUN_HEADER], range_name="A1")
+        return ws
+
+
+def already_sent(today: str) -> bool:
+    """오늘 브리핑이 이미 나갔는지. (PC 예약 실행 + GitHub 지연 실행이 겹쳐도 하루 1회만)
+    확인 실패 시 False — 중복 발송이 누락보다 낫다."""
+    try:
+        return today in {str(v).strip() for v in _run_ws().col_values(1)}
+    except Exception:
+        return False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="발송·기록 없이 출력만")
+    ap.add_argument("--force", action="store_true", help="오늘 이미 보냈어도 다시 실행")
     args = ap.parse_args()
 
     now = datetime.now(KST)
     if now.weekday() == 6:  # 일요일 아침은 스킵 (토요일 아침 = 미 금요장 마감 브리핑)
         print("일요일 — 스킵")
         return
+    today = now.strftime("%Y-%m-%d")
+    if not args.dry and not args.force and already_sent(today):
+        print(f"{today} 브리핑은 이미 발송됨 — 스킵")
+        return
+    if not args.dry:
+        # 시작 시점에 먼저 표시 — 실행 중(수 분) 겹쳐 들어온 두 번째 실행도 막는다
+        try:
+            _run_ws().append_row([today, now.strftime("%H:%M"), ""])
+        except Exception:
+            pass
 
     track_rows: list = []
     rg_text = regime_section()
@@ -202,6 +238,17 @@ def main() -> None:
     tracked = save_track(track_rows)
     from agents.notify import send_telegram
     sent = send_telegram(msg)
+    if not sent:
+        # 발송 실패 시 표시를 지워 다음 실행(백업 예약)이 다시 시도하게 한다
+        try:
+            ws = _run_ws()
+            col = ws.col_values(1)
+            for i in range(len(col), 1, -1):
+                if str(col[i - 1]).strip() == today:
+                    ws.delete_rows(i)
+                    break
+        except Exception:
+            pass
     print(f"sent={sent} tracked={tracked} alerts={n_alerts}")
 
 

@@ -299,6 +299,27 @@ def earnings_check(code: str) -> tuple[bool, str]:
     return _CHECK_CACHE[key]
 
 
+_IND_CACHE: dict[str, str] = {}
+
+
+def industry(code: str) -> str:
+    """네이버 업종 코드 (은행·반도체 등 세부 업종 단위). 실패 시 "" — 업종 한도에서 제외된다."""
+    code = re.sub(r"\D", "", str(code)).zfill(6)
+    if code not in _IND_CACHE:
+        try:
+            j = requests.get(f"{_BASE}/{code}/integration", headers=HEADERS, timeout=10).json()
+            _IND_CACHE[code] = str(j.get("industryCode") or "")
+        except Exception:
+            return ""
+    return _IND_CACHE[code]
+
+
+def industry_cap(n_stocks: int) -> int:
+    """같은 업종 최대 종목 수: 10종목 미만 1개, 10종목 이상 2개.
+    (2026-12-15 은행주 동반 급락 — 6종목 중 2종목이 은행이라 손실이 겹쳤다)"""
+    return 1 if n_stocks < 10 else 2
+
+
 def one_line(a: dict) -> str:
     """경고·호재 딱지를 한 줄로."""
     icon = {"danger": "🚨", "warn": "⚠️", "good": "✅"}

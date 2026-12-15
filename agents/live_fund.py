@@ -208,6 +208,7 @@ def process_rebalances(dry: bool = False) -> list[str]:
         n_new = max(0, n_stocks - len(keep_codes))
         entry_names = []
         trap_names: list[str] = []
+        ind_names: list[str] = []
         # 레짐 반영 펀드: 신규 매수 한도 = 목표 주식 비중 × NAV − 유지 종목 평가액
         # (기존 보유분을 강제로 줄이지는 않음 — 신규 편입만 제한)
         buy_cap = avail
@@ -245,6 +246,16 @@ def process_rebalances(dry: bool = False) -> list[str]:
                 return float(c) if pd.notna(c) else 0.0
 
             held = set(keep_codes)
+            # 업종 한도 (KR): 유지 종목 포함해 같은 업종 최대 1개(10종목 이상 2개)
+            ind_count: dict[str, int] = {}
+            ind_cap = 0
+            if market != "US":
+                from . import outlook as _ol
+                ind_cap = _ol.industry_cap(n_stocks)
+                for h in held:
+                    _i = _ol.industry(h)
+                    if _i:
+                        ind_count[_i] = ind_count.get(_i, 0) + 1
             for r in sr["rows"]:
                 if len(entry_names) >= n_new:
                     break
@@ -252,6 +263,10 @@ def process_rebalances(dry: bool = False) -> list[str]:
                 if c in held or c in {p.code for p in exits}:
                     continue
                 if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
+                    continue
+                _ind = _ol.industry(c) if ind_cap else ""
+                if _ind and ind_count.get(_ind, 0) >= ind_cap:
+                    ind_names.append(meta.get(c, {}).get("name", c))
                     continue
                 if market != "US":
                     # 이익 급감·적자 전환 종목은 신규 편입하지 않는다 (추천 생성기와 동일 규칙)
@@ -264,6 +279,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
                 if dry:
                     entry_names.append(name)
                     held.add(c)
+                    if _ind:
+                        ind_count[_ind] = ind_count.get(_ind, 0) + 1
                     continue
                 price = float(data[c]["close"].iloc[-1])
                 qty = int(budget // (price * (1 + _COST)))
@@ -280,6 +297,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
                 entry_names.append(f"{name} x{qty}")
                 spent += qty * price * (1 + _COST)
                 held.add(c)
+                if _ind:
+                    ind_count[_ind] = ind_count.get(_ind, 0) + 1
 
         if not dry:
             try:
@@ -295,6 +314,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
             lines.append(f"   편입: {', '.join(entry_names)}")
         if trap_names:
             lines.append(f"   이익 급감으로 편입 제외: {', '.join(trap_names[:5])}")
+        if ind_names:
+            lines.append(f"   업종 한도로 편입 제외: {', '.join(ind_names[:5])}")
         if regime_note:
             lines.append(regime_note)
         if not dry and (proceeds or spent):

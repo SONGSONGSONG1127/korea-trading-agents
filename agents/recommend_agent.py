@@ -22,7 +22,9 @@ _CORR_CAP = 0.65     # 이 이상 동행하면 '같은 움직임 클러스터'�
 _MAX_PEERS = 1       # 클러스터당 최대 2종목 (기존 동행 종목 1개까지 허용)
 
 
-def _diversify(ranked: list[dict], data: dict, n_stocks: int) -> tuple[list[dict], list[str]]:
+def _diversify(ranked: list[dict], data: dict, n_stocks: int,
+               ind_of: Callable[[str], str] | None = None, ind_cap: int = 0,
+               ind_skipped: list[str] | None = None) -> tuple[list[dict], list[str]]:
     """상관 기반 분산 (B3): 랭킹 순서대로 담되, 이미 담은 종목과
     120일 수익률 상관이 _CORR_CAP을 넘는 종목이 2개 이상이면 건너뛴다.
     (반도체 5개가 상위권이어도 2개까지만 — 가짜 분산 방지)
@@ -46,6 +48,8 @@ def _diversify(ranked: list[dict], data: dict, n_stocks: int) -> tuple[list[dict
 
     picked: list[dict] = []
     skipped: list[str] = []
+    ind_count: dict[str, int] = {}
+    ind_out: list[str] = []
     for r in ranked:
         if len(picked) >= n_stocks:
             break
@@ -55,14 +59,26 @@ def _diversify(ranked: list[dict], data: dict, n_stocks: int) -> tuple[list[dict
         if peers > _MAX_PEERS:
             skipped.append(r["code"])
             continue
+        # 업종 한도: 상관이 낮아 보여도 같은 업종은 충격을 함께 받는다 (은행주 동반 급락)
+        ind = ind_of(r["code"]) if (ind_of and ind_cap > 0) else ""
+        if ind and ind_count.get(ind, 0) >= ind_cap:
+            ind_out.append(r["code"])
+            continue
+        if ind:
+            ind_count[ind] = ind_count.get(ind, 0) + 1
         picked.append(r)
-    # 후보 부족 시 제외분으로 채움
+    # 후보 부족 시 제외분으로 채움 (업종 한도 제외분은 마지막에)
     if len(picked) < n_stocks:
-        for r in ranked:
+        rest = [r for r in ranked if r["code"] not in ind_out] + \
+               [r for r in ranked if r["code"] in ind_out]
+        for r in rest:
             if len(picked) >= n_stocks:
                 break
             if r not in picked and r["code"] in rets:
                 picked.append(r)
+    if ind_skipped is not None:
+        pk = {r["code"] for r in picked}
+        ind_skipped[:] = [c for c in ind_out if c not in pk]
     return picked, skipped
 
 
@@ -107,6 +123,7 @@ def build(
     floor: float = 0.0,
     trap_filter: bool = True,
     news_check: bool = True,
+    industry_limit: bool = True,
 ) -> dict:
     """
     regime_adjust : True면 지수 변동성에 따라 주식 비중 축소 (나머지 현금)
@@ -131,9 +148,20 @@ def build(
     ranked = list(sr["rows"])
     trap_skipped: list[dict] = []
 
+    # 업종 한도 (KR): 10종목 미만 업종당 1개, 이상 2개. US는 섹터 구분이 넓어 미적용.
+    ind_codes: list[str] = []
+    if industry_limit and market != "US":
+        from . import outlook as _ol
+        _ind_of, _ind_cap = _ol.industry, _ol.industry_cap(n_stocks)
+    else:
+        _ind_of, _ind_cap = None, 0
+
+    def _div(rk):
+        return _diversify(rk, data, n_stocks, _ind_of, _ind_cap, ind_codes)
+
     def _select() -> tuple[list[dict], list[str]]:
         nonlocal ranked
-        picked, corr_skipped = _diversify(ranked, data, n_stocks)
+        picked, corr_skipped = _div(ranked)
         if trap_filter and market != "US":
             from . import outlook
             for _ in range(4):
@@ -148,7 +176,7 @@ def build(
                 if not bad:
                     break
                 ranked = [r for r in ranked if r["code"] not in bad]
-                picked, corr_skipped = _diversify(ranked, data, n_stocks)
+                picked, corr_skipped = _div(ranked)
         return picked, corr_skipped
 
     picked, corr_skipped = _select()
@@ -331,5 +359,7 @@ def build(
         "n_ranked":       sr["n_ranked"],
         "corr_skipped":   corr_skipped,
         "trap_skipped":   trap_skipped,
-        "run_date":       str(pd.Timestamp.now().date()),
+        "industry_cap":   _ind_cap,
+        "industry_skipped": [meta.get(c, {}).get("name", c) for c in ind_codes],
+        "run_date":      str(pd.Timestamp.now().date()),
     }

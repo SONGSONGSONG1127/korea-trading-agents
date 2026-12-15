@@ -2052,6 +2052,12 @@ elif mode == MODE_PORTFOLIO:
                         st.markdown(f"- **{_t['name']}**({_t['code']}) — {_t['reason']}")
                     st.caption("순위 팩터가 전부 주가 기반이라, 재무가 꺾이는 종목은 따로 걸러냅니다. "
                                "올해·다음 분기 전망까지만 반영되며 내년 전망은 포함되지 않습니다.")
+            _is = _reco.get("industry_skipped") or []
+            if _reco.get("industry_cap"):
+                st.caption(
+                    f"🏭 업종 한도: 같은 업종 최대 {_reco['industry_cap']}종목"
+                    + (f" — 한도 초과로 제외: {', '.join(_is[:6])}" if _is else " — 초과 종목 없음")
+                    + " (한 업종 급락이 계좌 전체로 번지는 것을 막습니다)")
             if _fw:
                 _cs = _reco.get("corr_skipped") or []
                 st.caption(
