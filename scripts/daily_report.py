@@ -49,13 +49,14 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
                     else:
                         try:
                             t = portfolio_agent.close_position(s, portfolio=pf)
-                            if pf.startswith("펀드"):
-                                # 매도 대금은 펀드 현금으로 보존 (NAV·리밸 예산에 반영)
-                                try:
-                                    from agents import live_fund
-                                    live_fund.add_cash(pf, t["sell_px"] * s.quantity)
-                                except Exception:
-                                    pass
+                            # 매도 대금은 계좌 현금으로 보존 (NAV·리밸 예산에 반영).
+                            # 이름이 아니라 펀드설정 유무로 판단 — '모의-'로 시작하는 펀드 계좌는
+                            # 대금이 사라져 기준가가 깎이던 문제. 설정 없는 계좌는 아무 일도 없다.
+                            try:
+                                from agents import live_fund
+                                live_fund.add_cash(pf, t["sell_px"] * s.quantity)
+                            except Exception:
+                                pass
                             lines.append(f"  🤖 자동 {t['signal']} 집행: {t['name']} "
                                          f"→ 손익 {t['ret']:+.1f}% ({s.signal_reason})")
                         except Exception as e:
