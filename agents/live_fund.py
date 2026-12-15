@@ -120,6 +120,196 @@ def _trading_days_since(date_str: str, bench: pd.DataFrame) -> int:
     return int((dates > d0).sum())
 
 
+# ── 신규 편입 공통 로직 (리밸런싱·손절 후 대체 편입 공용) ───────────────
+
+_REENTRY_DAYS = 28   # 손절 종목 재매수 금지 기간 (달력일 ≈ 20거래일)
+
+
+def recent_stops(account: str, days: int = _REENTRY_DAYS) -> set[str]:
+    """최근 손절된 종목 코드. 순위가 여전히 높다고 다음 날 그대로 다시 사는 것을 막는다."""
+    from . import portfolio_agent
+    out: set[str] = set()
+    try:
+        cut = pd.Timestamp.now().normalize() - pd.Timedelta(days=days)
+        for t in portfolio_agent.load_trades(account):
+            if not str(t.get("사유", "")).startswith("손절"):
+                continue
+            try:
+                if pd.Timestamp(str(t.get("날짜"))) >= cut:
+                    out.add(portfolio_agent._norm_code(str(t.get("코드"))))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def _buy_new(account: str, market: str, n_stocks: int, n_new: int, budget: float,
+             held: set, exclude: set, data: dict, meta: dict, sr: dict,
+             today: str, dry: bool) -> dict:
+    """랭킹 상위 미보유 종목을 n_new개까지 편입. 관문: 동행 종목 제한 → 업종 한도 →
+    이익 급감 제외 → 예산으로 1주 이상 살 수 있을 것. budget = 종목당 예산.
+    반환: {"entries": [표시용], "spent": 지출, "trap": [...], "ind": [...]}"""
+    from . import portfolio_agent
+
+    entries: list[str] = []
+    trap: list[str] = []
+    ind_out: list[str] = []
+    spent = 0.0
+    rets = {c: d.copy().assign(date=lambda x: pd.to_datetime(x["date"]))
+            .set_index("date")["close"].pct_change().tail(120)
+            for c, d in data.items()}
+
+    def _corr(a: str, b: str) -> float:
+        if a not in rets or b not in rets:
+            return 0.0
+        j = pd.concat([rets[a], rets[b]], axis=1, join="inner").dropna()
+        if len(j) < 60:
+            return 0.0
+        c = j.corr().iloc[0, 1]
+        return float(c) if pd.notna(c) else 0.0
+
+    held = set(held)
+    # 업종 한도 (KR): 유지 종목 포함해 같은 업종 최대 1개(10종목 이상 2개)
+    ind_count: dict[str, int] = {}
+    ind_cap = 0
+    _ol = None
+    if market != "US":
+        from . import outlook as _ol
+        ind_cap = _ol.industry_cap(n_stocks)
+        for h in held:
+            _i = _ol.industry(h)
+            if _i:
+                ind_count[_i] = ind_count.get(_i, 0) + 1
+    for r in sr["rows"]:
+        if len(entries) >= n_new:
+            break
+        c = r["code"]
+        if c in held or c in exclude or c not in data:
+            continue
+        if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
+            continue
+        name = meta.get(c, {}).get("name", c)
+        _ind = _ol.industry(c) if ind_cap else ""
+        if _ind and ind_count.get(_ind, 0) >= ind_cap:
+            ind_out.append(name)
+            continue
+        if _ol is not None:
+            # 이익 급감·적자 전환 종목은 신규 편입하지 않는다 (추천 생성기와 동일 규칙)
+            _sev, _why = _ol.earnings_check(c)
+            if _sev:
+                trap.append(name)
+                continue
+        price = float(data[c]["close"].iloc[-1])
+        if dry and budget <= 0:
+            qty = 0
+        else:
+            qty = int(budget // (price * (1 + _COST)))
+            if qty < 1:
+                continue
+        if not dry:
+            portfolio_agent.add_position(
+                portfolio_agent.Position(
+                    code=c, name=name,
+                    buy_price=round(price * (1 + _COST), 2 if market == "US" else 0),
+                    quantity=qty, buy_date=today, market=market,
+                ),
+                portfolio=account,
+            )
+            spent += qty * price * (1 + _COST)
+        entries.append(f"{name} x{qty}" if qty else name)
+        held.add(c)
+        if _ind:
+            ind_count[_ind] = ind_count.get(_ind, 0) + 1
+    return {"entries": entries, "spent": spent, "trap": trap, "ind": ind_out}
+
+
+def refill_after_exits(sold: dict[str, list[dict]], dry: bool = False) -> list[str]:
+    """손절·익절로 빈 자리를 같은 날 바로 채운다 (펀드설정이 있는 계좌만).
+    sold: {계좌: [{"code", "name", "signal", "proceeds"}]}
+    예산 = 매도 대금 (현금 한도 내). 레짐 반영 계좌는 목표 주식 비중을 넘지 않게 제한.
+    손절된 종목은 _REENTRY_DAYS 동안 다시 사지 않는다. 지수 급락일에도 그대로 집행
+    (급락일을 따로 취급해도 이득이 확인되지 않음 — 2026-12-15 검증)."""
+    from . import factors, portfolio_agent, recommend_agent
+
+    if not sold:
+        return []
+    try:
+        configs = {str(c.get("계좌", "")): c for c in load_configs()}
+    except Exception as e:
+        return [f"(대체 편입 실패 — 펀드설정 로드: {e})"]
+    lines: list[str] = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    cache: dict[str, tuple] = {}
+    for account, items in sold.items():
+        cfg = configs.get(account)
+        if not cfg or not items:
+            continue
+        market = str(cfg.get("시장", "KR"))
+        try:
+            n_stocks = int(cfg.get("종목수", 10))
+        except (TypeError, ValueError):
+            continue
+        try:
+            if market not in cache:
+                data, bench, meta = recommend_agent.load_market_data(market)
+                cache[market] = (data, bench, meta)
+            data, bench, meta = cache[market]
+            sr = factors.smart_rank(data, bench, n_top=n_stocks * 4)
+            positions = portfolio_agent.load_positions(account)
+        except Exception as e:
+            lines.append(f"🔁 {account}: 대체 편입 실패 — {e}")
+            continue
+
+        sold_codes = {str(x["code"]) for x in items}
+        held_pos = [p for p in positions if p.code not in sold_codes]
+        n_new = min(len(items), max(0, n_stocks - len(held_pos)))
+        if n_new <= 0:
+            continue
+        proceeds = sum(float(x.get("proceeds") or 0) for x in items)
+        cash = get_cash(account) + (proceeds if dry else 0.0)   # dry: 아직 입금 전
+        budget_total = min(proceeds, cash)
+        note = ""
+        reg_on, reg_floor = regime_setting(cfg)
+        if reg_on:
+            try:
+                from . import regime as _regime
+                rv = _regime.realized_vol(bench["close"])
+                expo = _regime.exposure(rv, floor=reg_floor)
+                held_val = 0.0
+                for p in held_pos:
+                    d = data.get(p.code)
+                    px = float(d["close"].iloc[-1]) if d is not None and len(d) else float(p.buy_price)
+                    held_val += px * p.quantity
+                cap = max(0.0, expo * (held_val + cash) - held_val)
+                if cap < budget_total:
+                    note = f" (레짐 한도로 {cap:,.0f}까지만 매수)"
+                    budget_total = cap
+            except Exception:
+                pass
+        banned = recent_stops(account) | {str(x["code"]) for x in items if x.get("signal") == "손절"}
+        res = _buy_new(account, market, n_stocks, n_new, budget_total / n_new,
+                       {p.code for p in held_pos}, sold_codes | banned,
+                       data, meta, sr, today, dry)
+        if not dry and res["spent"]:
+            try:
+                set_cash(account, get_cash(account) - res["spent"])
+            except Exception:
+                pass
+        tag = "[dry] " if dry else ""
+        out_txt = ", ".join(f"{x['name']}({x['signal']})" for x in items)
+        if res["entries"]:
+            lines.append(f"🔁 *{account}* {tag}대체 편입: {out_txt} → {', '.join(res['entries'])}{note}")
+        else:
+            lines.append(f"🔁 *{account}* {tag}대체 편입 없음: {out_txt} — 예산·조건에 맞는 종목 없음{note}")
+        if res["trap"]:
+            lines.append(f"   이익 급감으로 제외: {', '.join(res['trap'][:5])}")
+        if res["ind"]:
+            lines.append(f"   업종 한도로 제외: {', '.join(res['ind'][:5])}")
+    return lines
+
+
+
 def process_rebalances(dry: bool = False) -> list[str]:
     """리밸 주기 도래한 펀드 계좌들을 처리. 텔레그램용 메시지 라인 반환."""
     from . import factors, portfolio_agent, recommend_agent
@@ -231,74 +421,13 @@ def process_rebalances(dry: bool = False) -> list[str]:
             except Exception as e:
                 regime_note = f"   레짐 반영 실패(미적용): {e}"
         if n_new > 0 and (dry or avail > 0):
-            budget = (buy_cap / n_new) if not dry else 0.0
-            rets = {c: d.copy().assign(date=lambda x: pd.to_datetime(x["date"]))
-                    .set_index("date")["close"].pct_change().tail(120)
-                    for c, d in data.items()}
-
-            def _corr(a: str, b: str) -> float:
-                if a not in rets or b not in rets:
-                    return 0.0
-                j = pd.concat([rets[a], rets[b]], axis=1, join="inner").dropna()
-                if len(j) < 60:
-                    return 0.0
-                c = j.corr().iloc[0, 1]
-                return float(c) if pd.notna(c) else 0.0
-
-            held = set(keep_codes)
-            # 업종 한도 (KR): 유지 종목 포함해 같은 업종 최대 1개(10종목 이상 2개)
-            ind_count: dict[str, int] = {}
-            ind_cap = 0
-            if market != "US":
-                from . import outlook as _ol
-                ind_cap = _ol.industry_cap(n_stocks)
-                for h in held:
-                    _i = _ol.industry(h)
-                    if _i:
-                        ind_count[_i] = ind_count.get(_i, 0) + 1
-            for r in sr["rows"]:
-                if len(entry_names) >= n_new:
-                    break
-                c = r["code"]
-                if c in held or c in {p.code for p in exits}:
-                    continue
-                if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
-                    continue
-                _ind = _ol.industry(c) if ind_cap else ""
-                if _ind and ind_count.get(_ind, 0) >= ind_cap:
-                    ind_names.append(meta.get(c, {}).get("name", c))
-                    continue
-                if market != "US":
-                    # 이익 급감·적자 전환 종목은 신규 편입하지 않는다 (추천 생성기와 동일 규칙)
-                    from . import outlook as _outlook
-                    _sev, _why = _outlook.earnings_check(c)
-                    if _sev:
-                        trap_names.append(meta.get(c, {}).get("name", c))
-                        continue
-                name = meta.get(c, {}).get("name", c)
-                if dry:
-                    entry_names.append(name)
-                    held.add(c)
-                    if _ind:
-                        ind_count[_ind] = ind_count.get(_ind, 0) + 1
-                    continue
-                price = float(data[c]["close"].iloc[-1])
-                qty = int(budget // (price * (1 + _COST)))
-                if qty < 1:
-                    continue
-                portfolio_agent.add_position(
-                    portfolio_agent.Position(
-                        code=c, name=name,
-                        buy_price=round(price * (1 + _COST), 2 if market == "US" else 0),
-                        quantity=qty, buy_date=today, market=market,
-                    ),
-                    portfolio=account,
-                )
-                entry_names.append(f"{name} x{qty}")
-                spent += qty * price * (1 + _COST)
-                held.add(c)
-                if _ind:
-                    ind_count[_ind] = ind_count.get(_ind, 0) + 1
+            banned = recent_stops(account)
+            res = _buy_new(account, market, n_stocks, n_new,
+                           (buy_cap / n_new) if not dry else 0.0,
+                           set(keep_codes), {p.code for p in exits} | banned,
+                           data, meta, sr, today, dry)
+            entry_names, spent = res["entries"], res["spent"]
+            trap_names, ind_names = res["trap"], res["ind"]
 
         if not dry:
             try:

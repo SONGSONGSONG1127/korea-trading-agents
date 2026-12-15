@@ -28,6 +28,7 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
     """전 계좌 신호 요약. '모의' 계좌는 손절/익절 신호를 자동 집행. (텍스트, 경보 수)"""
     from agents import portfolio_agent
     lines, n_alerts = [], 0
+    sold: dict[str, list[dict]] = {}
     try:
         for pf in portfolio_agent.list_portfolios():
             positions = portfolio_agent.load_positions(pf)
@@ -46,9 +47,15 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
                     # 모의계좌: 자동 청산 + 매매이력 기록 (실계좌는 알림만)
                     if dry:
                         lines.append(f"  🤖[dry] 자동 {s.signal} 예정: {s.name}")
+                        sold.setdefault(pf, []).append({
+                            "code": s.code, "name": s.name, "signal": s.signal,
+                            "proceeds": s.current_price * 0.997 * s.quantity})
                     else:
                         try:
                             t = portfolio_agent.close_position(s, portfolio=pf)
+                            sold.setdefault(pf, []).append({
+                                "code": s.code, "name": s.name, "signal": s.signal,
+                                "proceeds": t["sell_px"] * s.quantity})
                             # 매도 대금은 계좌 현금으로 보존 (NAV·리밸 예산에 반영).
                             # 이름이 아니라 펀드설정 유무로 판단 — '모의-'로 시작하는 펀드 계좌는
                             # 대금이 사라져 기준가가 깎이던 문제. 설정 없는 계좌는 아무 일도 없다.
@@ -65,6 +72,13 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
                     lines.append(f"  🚨 {s.signal}: {s.name} — {s.signal_reason}")
     except Exception as e:
         lines.append(f"(포트폴리오 점검 실패: {e})")
+    # 손절·익절로 빈 자리는 같은 날 바로 채운다 (펀드설정 있는 계좌만)
+    if sold:
+        try:
+            from agents import live_fund
+            lines.extend(live_fund.refill_after_exits(sold, dry=dry))
+        except Exception as e:
+            lines.append(f"(대체 편입 실패: {e})")
     return "\n".join(lines), n_alerts
 
 
