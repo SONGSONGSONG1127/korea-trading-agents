@@ -2108,7 +2108,8 @@ elif mode == MODE_PORTFOLIO:
                             floor=float(_reco.get("regime_floor") or 0),
                         )
                     ss.pf_selected = reco_name
-                    _msg = (f"✅ 펀드 '{reco_name}' 개시 — {_n_saved}종목, 4주 주기 자동 리밸런싱이 "
+                    ss.pf_goto = reco_name
+                    _msg =(f"✅ 펀드 '{reco_name}' 개시 — {_n_saved}종목, 4주 주기 자동 리밸런싱이 "
                             f"아침 브리핑에서 관리됩니다." if reco_fund else
                             f"✅ '{reco_name}' 계좌에 {_n_saved}종목 저장 — "
                             f"종가 + 0.3%(수수료·슬리피지)가 매수가로 기록됐습니다.")
@@ -2116,6 +2117,14 @@ elif mode == MODE_PORTFOLIO:
                     st.rerun()
                 except Exception as e:
                     st.error(f"저장 실패: {e}")
+    # 계좌 추가·이름 변경·추천 저장 뒤에 그 계좌로 이동 — 선택 상자는 자체 상태(key)가
+    # 우선이라, 상자를 그리기 전에 그 상태를 직접 맞춰야 한다 (안 하면 이전 계좌에 머문다).
+    _goto = ss.pop("pf_goto", None)
+    if _goto in portfolios:
+        ss["pf_select_box"] = _goto
+        ss.pf_selected = _goto
+    elif ss.get("pf_select_box") not in portfolios:
+        ss.pop("pf_select_box", None)
     bar_l, bar_m, bar_r = st.columns([3, 1.5, 1.5])
     with bar_l:
         selected_pf = st.selectbox(
@@ -2135,6 +2144,7 @@ elif mode == MODE_PORTFOLIO:
                     try:
                         portfolio_agent.add_portfolio(n)
                         ss.pf_selected = n
+                        ss.pf_goto = n
                         st.rerun()
                     except Exception as e:
                         st.error(str(e))
@@ -2145,16 +2155,28 @@ elif mode == MODE_PORTFOLIO:
 
     with bar_r:
         with st.popover("⚙️ 계좌 관리"):
-            rename_val = st.text_input("이름 변경", value=selected_pf, key="rename_pf_val")
+            # 입력칸 key를 계좌별로 둔다 — 하나로 쓰면 다른 계좌를 골라도 처음 계좌 이름이 남는다
+            rename_val = st.text_input("이름 변경", value=selected_pf,
+                                       key=f"rename_pf_val_{selected_pf}")
+            _auto = ("모의", "펀드")
+            if selected_pf.startswith(_auto):
+                st.caption("이름이 '모의' 또는 '펀드'로 시작해야 자동 손절·리밸런싱이 유지됩니다.")
             if st.button("이름 변경", key="btn_rename_pf"):
-                new_n = ss.get("rename_pf_val", "").strip()
-                if new_n and new_n != selected_pf:
+                new_n = (rename_val or "").strip()
+                if not new_n or new_n == selected_pf:
+                    st.warning("새 이름을 입력해 주세요.")
+                elif new_n in portfolios:
+                    st.warning("같은 이름의 계좌가 이미 있습니다.")
+                elif new_n.startswith("_"):
+                    st.warning("'_'로 시작하는 이름은 쓸 수 없습니다.")
+                else:
                     try:
                         portfolio_agent.rename_portfolio(selected_pf, new_n)
                         ss.pf_selected = new_n
+                        ss.pf_goto = new_n
                         st.rerun()
                     except Exception as e:
-                        st.error(str(e))
+                        st.error(f"이름 변경 실패: {e}")
             st.divider()
             st.caption(f"**{selected_pf}** 계좌를 삭제합니다.")
             if st.button("🗑️ 계좌 삭제", key="btn_del_pf", type="secondary"):

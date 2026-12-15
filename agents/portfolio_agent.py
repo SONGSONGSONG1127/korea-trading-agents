@@ -128,10 +128,31 @@ def add_portfolio(name: str) -> None:
 
 
 def rename_portfolio(old_name: str, new_name: str) -> None:
-    """계좌 이름 변경."""
+    """계좌 이름 변경. 펀드설정·기준가·매매이력·장중알림에 적힌 계좌명도 함께 바꾼다
+    (안 바꾸면 리밸런싱 설정·기준가 기록·매매 이력이 옛 이름에 남아 끊긴다)."""
     sh = _spreadsheet()
     ws = sh.worksheet(old_name)
     ws.update_title(new_name)
+    for ws2 in sh.worksheets():
+        if not ws2.title.startswith("_"):
+            continue
+        try:
+            head = ws2.row_values(1)
+            if "계좌" not in head:
+                continue
+            col = head.index("계좌") + 1
+            vals = ws2.col_values(col)
+            cells = [{"range": gspread_a1(i, col), "values": [[new_name]]}
+                     for i, v in enumerate(vals, 1) if i > 1 and str(v) == old_name]
+            if cells:
+                ws2.batch_update(cells)
+        except Exception:
+            continue
+
+
+def gspread_a1(row: int, col: int) -> str:
+    from gspread.utils import rowcol_to_a1
+    return rowcol_to_a1(row, col)
 
 
 def delete_portfolio(name: str) -> None:
