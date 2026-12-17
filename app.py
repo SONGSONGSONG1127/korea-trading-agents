@@ -13,7 +13,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from agents import (backdata_agent, backtest, chart_tutor, community, discount_agent, fund_agent,
+from agents import (backdata_agent, backtest, chart_tutor, community, decision_log, discount_agent, etf_alloc,
+                    fund_agent,
                     fundamental_agent, live_fund, market_brief, news_agent, portfolio_agent,
                     recommend_agent, regime, scoring, screener, stock_search, strategy_agent,
                     technical_agent, track_record, us_data, us_fundamental, us_screener)
@@ -415,6 +416,17 @@ def score_color(score: int) -> str:
     if score >= 25:
         return "gray"
     return DOWN_COLOR
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _fund_configs() -> list[dict]:
+    """_펀드설정 시트 (1분 캐시 — 화면을 다시 그릴 때마다 시트를 읽지 않도록)."""
+    return live_fund.load_configs()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _decisions(account: str) -> list[dict]:
+    return decision_log.load(account)
 
 
 def render_regime_banner(market: str) -> None:
@@ -1900,15 +1912,100 @@ elif mode == MODE_PORTFOLIO:
     # ── 계좌 선택 / 관리 바 ─────────────────────────────────────────────
     st.title("💼 내 포트폴리오")
 
+    # ── 📦 ETF 배분 포트폴리오 (검증을 통과한 방식) ──────────────────────
+    ss.setdefault("alloc", None)
+    with st.expander("📦 ETF 배분 포트폴리오 만들기 — KODEX 200 + TIGER 미국S&P500 (검증 통과)",
+                     expanded=ss.get("alloc") is None and ss.get("reco") is None):
+        st.caption(
+            "국내 지수 ETF와 미국 지수 ETF를 나눠 듭니다. 두 ETF 모두 주식처럼 증권 앱에서 종목코드로 사면 됩니다 "
+            "(채권·금은 넣지 않았습니다 — 검증에서 수익을 높이지 못했습니다)."
+        )
+        st.markdown(
+            "| 2007~2026 검증 (세후) | 연수익 | 최대 낙폭 | 6개월 손실 확률 |\n|---|---|---|---|\n"
+            "| KODEX 200만 보유 | +9.3% | −53% | 39% |\n"
+            "| **반반 보유** | **+10.8%** | **−40%** | **26%** |\n"
+            "| 12개월 강한 쪽 | +12.2% | −51% | 29% |"
+        )
+        st.caption(
+            "실제 ETF 가격·분배금, 매매 비용 0.1%, 세금 15.4%(분배금·해외지수 ETF 매매차익) 반영. "
+            "2020-08 이전 미국 쪽은 SPY×환율 근사. '강한 쪽'은 기준 기간을 6개월로 바꾸면 +9.0%로 떨어지는 민감한 규칙입니다. "
+            "과거 성과가 앞으로도 이어진다는 보장은 없고, 투자 권유가 아닙니다."
+        )
+        ac1, ac2 = st.columns([2, 1])
+        alloc_rule = ac1.radio("방식", list(etf_alloc.RULES), key="alloc_rule",
+                               format_func=lambda k: etf_alloc.RULES[k])
+        _acap_txt = ac2.text_input("투자금 (원)", value="5,000,000", key="alloc_cap_txt")
+        alloc_cap = float(re.sub(r"[^\d]", "", _acap_txt) or 0)
+        ac2.caption(f"적용: **{alloc_cap:,.0f}원**" if alloc_cap > 0 else "⚠️ 금액을 입력하세요")
+        if st.button("📦 배분 계산", type="primary", key="alloc_btn", disabled=alloc_cap <= 0):
+            try:
+                with st.spinner("ETF 시세 조회 중..."):
+                    ss.alloc = etf_alloc.build(alloc_cap, alloc_rule)
+            except Exception as e:
+                st.error(f"계산 실패: {e}")
+                ss.alloc = None
+        _al = ss.get("alloc")
+        if _al:
+            st.dataframe(pd.DataFrame([{
+                "ETF": f"{r['name']}({r['code']})",
+                "12개월 수익률": f"{r['mom']:+.1%}",
+                "비중": f"{r['weight']:.0%}",
+                "현재가": f"{r['price']:,.0f}원",
+                "수량": r["qty"],
+                "금액": f"{r['amount']:,.0f}원",
+            } for r in _al["rows"]]), hide_index=True, use_container_width=True)
+            st.caption(f"{_al['price_date']} 종가 기준 · {etf_alloc.RULES[_al['rule']]} · "
+                       f"투자 {_al['invested']:,.0f}원 + 현금 {_al['cash']:,.0f}원")
+            if not any(r["qty"] > 0 for r in _al["rows"]):
+                st.info("두 ETF 모두 12개월 수익률이 마이너스라 지금은 전액 현금입니다. 매달 첫 브리핑에서 다시 점검합니다.")
+            av1, av2 = st.columns([2, 1.4])
+            alloc_name = av1.text_input("계좌명", value=f"배분-{_al['run_date'][5:].replace('-', '')}",
+                                        key="alloc_name")
+            av2.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
+            if av2.button("📝 모의 계좌로 저장", type="primary", key="alloc_save"):
+                _an = (alloc_name or "").strip()
+                if not _an or _an.startswith("_"):
+                    st.warning("계좌명을 입력해 주세요 ('_'로 시작할 수 없습니다).")
+                elif _an in portfolios:
+                    st.warning("같은 이름의 계좌가 이미 있습니다.")
+                else:
+                    try:
+                        portfolio_agent.add_portfolio(_an)
+                        for r in _al["rows"]:
+                            if r["qty"] > 0:
+                                portfolio_agent.add_position(
+                                    portfolio_agent.Position(
+                                        code=r["code"], name=r["name"],
+                                        buy_price=round(r["price"] * (1 + etf_alloc.COST)),
+                                        quantity=int(r["qty"]), buy_date=_al["run_date"], market="KR"),
+                                    portfolio=_an)
+                        live_fund.save_config(
+                            account=_an, market="KR", n_stocks=len(etf_alloc.ASSETS), rebalance_days=0,
+                            weighting=etf_alloc.PREFIX + _al["rule"], start_date=_al["run_date"],
+                            capital=float(_al["capital"]), cash=float(_al["cash"]))
+                        ss.pf_selected = _an
+                        ss.pf_goto = _an
+                        ss.alloc = None
+                        _fund_configs.clear()
+                        st.success(f"✅ '{_an}' 저장 — 비중 점검은 아침 브리핑이 자동으로 합니다.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"저장 실패: {e}")
+
     # ── ✨ 추천 포트폴리오 생성기 (모의투자 시작점) ──────────────────────
     ss.setdefault("reco", None)
     _rmkt = ss.market
     _runit = "$" if _rmkt == "US" else "원"
     with st.expander(
-        f"✨ 추천 포트폴리오 만들기 — 투자금만 넣으면 종목·비중·수량까지 "
+        f"✨ 종목 추천 포트폴리오 만들기 (검증 미통과) — "
         f"({'🇺🇸 S&P500' if _rmkt == 'US' else '🇰🇷 국장'})",
-        expanded=ss.get("reco") is None,
+        expanded=False,
     ):
+        if _rmkt != "US":
+            st.warning(
+                "이 종목 추천 규칙은 장기 검증을 통과하지 못했습니다. 2008~2026년 재현 결과 연 −12% "
+                "(같은 기간 코스피 +6%), 6개월 손실 확률 60%. 아래 도움말의 '1년 백테스트' 수치는 "
+                "짧은 기간 결과라 믿기 어렵습니다. 연습·관찰용으로만 쓰세요.")
         st.caption(
             "멀티팩터 랭킹(IC 검증 통과 팩터만 편입) + 상관 분산으로 종목·비중·수량까지 계산합니다. "
             "모의투자 계좌로 저장하면 손절선·목표가·신호가 자동 추적되고, 같은 표로 실전 매수도 따라할 수 있어요."
@@ -2109,6 +2206,7 @@ elif mode == MODE_PORTFOLIO:
                         )
                     ss.pf_selected = reco_name
                     ss.pf_goto = reco_name
+                    _fund_configs.clear()
                     _msg =(f"✅ 펀드 '{reco_name}' 개시 — {_n_saved}종목, 4주 주기 자동 리밸런싱이 "
                             f"아침 브리핑에서 관리됩니다." if reco_fund else
                             f"✅ '{reco_name}' 계좌에 {_n_saved}종목 저장 — "
@@ -2160,7 +2258,8 @@ elif mode == MODE_PORTFOLIO:
                                        key=f"rename_pf_val_{selected_pf}")
             _auto = ("모의", "펀드")
             if selected_pf.startswith(_auto):
-                st.caption("이름이 '모의' 또는 '펀드'로 시작해야 자동 손절·리밸런싱이 유지됩니다.")
+                st.caption("자동집행 여부는 아래 🤖 스위치로 정합니다 (이름과 무관). "
+                           "이름은 꼭 여기서 바꾸세요 — 구글 시트에서 탭 이름을 직접 바꾸면 설정이 끊깁니다.")
             if st.button("이름 변경", key="btn_rename_pf"):
                 new_n = (rename_val or "").strip()
                 if not new_n or new_n == selected_pf:
@@ -2172,6 +2271,7 @@ elif mode == MODE_PORTFOLIO:
                 else:
                     try:
                         portfolio_agent.rename_portfolio(selected_pf, new_n)
+                        _fund_configs.clear()
                         ss.pf_selected = new_n
                         ss.pf_goto = new_n
                         st.rerun()
@@ -2182,6 +2282,7 @@ elif mode == MODE_PORTFOLIO:
             if st.button("🗑️ 계좌 삭제", key="btn_del_pf", type="secondary"):
                 try:
                     portfolio_agent.delete_portfolio(selected_pf)
+                    _fund_configs.clear()
                     ss.pf_selected = None
                     st.rerun()
                 except Exception as e:
@@ -2191,14 +2292,89 @@ elif mode == MODE_PORTFOLIO:
     st.divider()
 
     # ── 🏦 펀드 기준가 (라이브 펀드 계좌만) ──────────────────────────────
-    if selected_pf.startswith("펀드"):
-        try:
-            _fcfg = next((c for c in live_fund.load_configs()
-                          if str(c.get("계좌")) == selected_pf), None)
-        except Exception:
-            _fcfg = None
+    # 이름이 아니라 펀드설정 유무로 판단 (ETF 배분 계좌·'모의-' 펀드 계좌도 표시)
+    try:
+        _fcfg = next((c for c in _fund_configs()
+                      if str(c.get("계좌")) == selected_pf), None)
+    except Exception:
+        _fcfg = None
+    _is_alloc = bool(_fcfg) and etf_alloc.is_alloc(_fcfg)
+    if _is_alloc:
+        _arule = etf_alloc.rule_of(_fcfg)
+        st.info(
+            f"📦 **ETF 배분 계좌** — {etf_alloc.RULES[_arule]} · 다음 점검: "
+            f"{etf_alloc.next_check(_arule, str(_fcfg.get('최종리밸일') or _fcfg.get('개시일') or ''))}  \n"
+            "손절·익절 규칙은 적용하지 않습니다. 아래 표의 손절선·목표가·신호는 참고용이며 자동 집행되지 않습니다. "
+            "분배금 입금은 모의 장부에 반영되지 않습니다.")
+    # ── 🤖 자동집행 스위치 (계좌 이름과 무관) ─────────────────────────────
+    _auto_now = live_fund.auto_on(_fcfg, selected_pf)
+    with st.container(border=True):
+        sw1, sw2 = st.columns([3, 1.2])
         if _fcfg:
-            with st.expander("🏦 펀드 기준가 — 일별 NAV 추이", expanded=True):
+            sw1.markdown(
+                ("🟢 **자동집행 중** — 아침 브리핑이 " if _auto_now else "⏸️ **자동집행 정지** — ")
+                + ("비중 점검" if _is_alloc else "손절·익절, 빈자리 대체 편입, 4주 리밸런싱")
+                + ("을 이 장부에 반영하고 텔레그램으로 알립니다." if _auto_now
+                   else "을 하지 않고 신호 알림만 보냅니다."))
+            sw1.caption("증권사 연동 전이라 실제 주문은 나가지 않습니다. 장부가 먼저 바뀌므로 실제 계좌는 "
+                        "텔레그램 내용을 보고 직접 맞춰야 합니다.")
+            if sw2.button("⏸️ 자동집행 정지" if _auto_now else "▶️ 자동집행 시작",
+                          key=f"auto_sw_{selected_pf}", type="secondary" if _auto_now else "primary",
+                          use_container_width=True):
+                try:
+                    live_fund.set_auto(selected_pf, not _auto_now)
+                    decision_log.add(selected_pf, "설정", "자동집행", "정지" if _auto_now else "시작",
+                                     "앱에서 사용자가 변경")
+                    decision_log.flush()
+                    _fund_configs.clear()
+                    _decisions.clear()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"설정 저장 실패: {e}")
+        else:
+            sw1.markdown(
+                ("🟢 **자동 손절·익절만 동작** (이름이 모의/펀드로 시작) — " if _auto_now else "⚪ **자동 관리 미연결** — ")
+                + "리밸런싱·대체 편입·기준가 기록을 쓰려면 자동 관리를 연결하세요.")
+            with sw2.popover("🔗 자동 관리 연결", use_container_width=True):
+                try:
+                    _cpos = portfolio_agent.load_positions(selected_pf)
+                except Exception:
+                    _cpos = []
+                _cmkt = "US" if any(p.market == "US" for p in _cpos) else "KR"
+                _ccost = sum(p.buy_price * p.quantity for p in _cpos)
+                st.caption(f"현재 보유 {len(_cpos)}종목 · 매수금액 {_ccost:,.0f}")
+                _cn = st.number_input("목표 종목 수", 1, 30, max(1, len(_cpos)), key=f"conn_n_{selected_pf}")
+                _ccash = st.number_input("현금 (주식 외 남은 돈)", min_value=0.0, value=0.0, step=10000.0,
+                                         key=f"conn_cash_{selected_pf}")
+                st.caption("리밸런싱 주기 20거래일 · 연결 직후에는 **정지 상태**로 시작합니다. "
+                           "초기자본 = 매수금액 + 현금으로 기록됩니다.")
+                if st.button("연결", key=f"conn_btn_{selected_pf}", type="primary", disabled=not _cpos):
+                    try:
+                        live_fund.save_config(
+                            account=selected_pf, market=_cmkt, n_stocks=int(_cn), rebalance_days=20,
+                            weighting="score", start_date=pd.Timestamp.now().strftime("%Y-%m-%d"),
+                            capital=_ccost + float(_ccash), cash=float(_ccash), auto=False)
+                        _fund_configs.clear()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"연결 실패: {e}")
+
+    # ── 🧾 판단 기록 — 왜 이렇게 판단했나 ────────────────────────────────
+    try:
+        _dec = _decisions(selected_pf)
+    except Exception:
+        _dec = []
+    with st.expander(f"🧾 판단 기록 — 왜 이렇게 판단했나 ({len(_dec)}건)", expanded=False):
+        if _dec:
+            st.dataframe(pd.DataFrame(_dec)[["날짜", "시각", "구분", "대상", "판단", "사유"]],
+                         hide_index=True, use_container_width=True)
+            st.caption("자동 프로그램이 내린 매도·매수·보류와 그 근거입니다. 아침 브리핑 때마다 쌓입니다.")
+        else:
+            st.caption("아직 기록이 없습니다. 다음 아침 브리핑부터 매도·매수·보류 판단과 사유가 여기에 쌓입니다.")
+
+    if True:
+        if _fcfg:
+            with st.expander("🏦 기준가 — 일별 NAV 추이", expanded=True):
                 def _fnum(v):
                     try:
                         return float(v or 0)
@@ -2223,7 +2399,7 @@ elif mode == MODE_PORTFOLIO:
                                        f" → 초과 **{(_fret - _fbm) * 100:+.1f}%p**")
                     st.markdown(_fhead)
                 _freg_on, _freg_floor = live_fund.regime_setting(_fcfg)
-                _freg_new = st.toggle(
+                _freg_new = _freg_on if _is_alloc else st.toggle(
                     "🌦️ 리밸런싱 때 레짐 반영 (변동성 높으면 신규 매수 축소)",
                     value=_freg_on, key=f"freg_{selected_pf}",
                     help="켜면 4주 리밸런싱 때 목표 주식 비중(15% ÷ 지수 변동성)을 넘는 신규 매수를 하지 않고 "
@@ -2232,6 +2408,7 @@ elif mode == MODE_PORTFOLIO:
                 if _freg_new != _freg_on:
                     try:
                         live_fund.set_regime(selected_pf, _freg_new, _freg_floor)
+                        _fund_configs.clear()
                         st.toast("레짐 반영 " + ("켜짐" if _freg_new else "꺼짐"))
                     except Exception as e:
                         st.error(f"설정 저장 실패: {e}")
@@ -2328,14 +2505,14 @@ elif mode == MODE_PORTFOLIO:
         m1.metric("포지션 수", f"{len(signals)}개")
         m2.metric("총 매수금액", _pfmt(total_invest))
         m3.metric("총 평가금액", _pfmt(total_eval))
-        _is_fund_acct = selected_pf.startswith(("펀드", "모의"))
+        _is_fund_acct = selected_pf.startswith(("펀드", "모의")) or bool(_fcfg)
         m4.metric("보유 종목 손익" if _is_fund_acct else "총 손익",
                   _pfmt_s(total_pl), f"{total_pl_pct:+.1f}%",
                   delta_color="normal" if total_pl >= 0 else "inverse")
         if _is_fund_acct:
             st.caption(
                 "ℹ️ 위 손익은 **지금 들고 있는 종목만**의 평가손익입니다. 이미 손절·청산된 종목의 실현손익과 "
-                "현금은 빠져 있어요. 계좌 전체 성과는 위 🏦 펀드 기준가(설정 후 수익률) 또는 아래 🧾 매매 이력을 보세요."
+                "현금은 빠져 있어요. 계좌 전체 성과는 위 🏦 기준가(설정 후 수익률) 또는 아래 🧾 매매 이력을 보세요."
             )
 
         if _pf_us:

@@ -106,8 +106,12 @@ def run(dry: bool = False) -> tuple[str, int]:
     lines: list[str] = []
     rows: list[list] = []
     n_checked = 0
+    from . import etf_alloc
+    alloc_pfs = etf_alloc.alloc_accounts()
     try:
         for pf in portfolio_agent.list_portfolios():
+            if pf in alloc_pfs or pf.startswith("배분"):   # 이름 확인은 설정 조회 실패 대비
+                continue   # ETF 배분 계좌는 손절·익절 규칙이 없다
             positions = [p for p in portfolio_agent.load_positions(pf)
                          if market_open(p.market)]
             for p in positions:

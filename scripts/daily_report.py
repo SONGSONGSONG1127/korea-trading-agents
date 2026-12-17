@@ -29,6 +29,12 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
     from agents import portfolio_agent
     lines, n_alerts = [], 0
     sold: dict[str, list[dict]] = {}
+    from agents import decision_log, etf_alloc, live_fund
+    try:
+        cfg_by = {str(c.get("계좌")): c for c in live_fund.load_configs()}
+    except Exception:
+        cfg_by = {}
+    alloc_pfs = {a for a, c in cfg_by.items() if etf_alloc.is_alloc(c)}
     try:
         for pf in portfolio_agent.list_portfolios():
             positions = portfolio_agent.load_positions(pf)
@@ -39,8 +45,13 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
             total_inv = sum(s.buy_price * s.quantity for s in sigs)
             total_ev = sum(s.eval_amount for s in sigs)
             pl_pct = (total_ev / total_inv - 1) * 100 if total_inv else 0
+            if pf in alloc_pfs or pf.startswith("배분"):   # 이름 확인은 설정 조회 실패 대비
+                # ETF 배분 계좌: 손절·익절 규칙 없음 (검증에 없던 규칙) — 경보도 내지 않는다
+                lines.append(f"*{pf}* — 보유분 수익률 {pl_pct:+.1f}% (ETF 배분 · 손절·익절 없음)")
+                continue
             lines.append(f"*{pf}* — 수익률 {pl_pct:+.1f}% ({len(sigs)}종목)")
-            is_paper = pf.startswith(("모의", "펀드"))
+            # 자동집행: 설정의 스위치(Y/N)가 우선, 없으면 종전처럼 이름(모의/펀드)으로 판단
+            is_paper = live_fund.auto_on(cfg_by.get(pf), pf)
             for s in alerts:
                 n_alerts += 1
                 if is_paper and s.signal in ("손절", "익절") and not s.error:
@@ -66,10 +77,14 @@ def portfolio_section(dry: bool = False) -> tuple[str, int]:
                                 pass
                             lines.append(f"  🤖 자동 {t['signal']} 집행: {t['name']} "
                                          f"→ 손익 {t['ret']:+.1f}% ({s.signal_reason})")
+                            decision_log.add(pf, s.signal, s.name, f"매도 {s.quantity}주",
+                                             f"{s.signal_reason} · 손익 {t['ret']:+.1f}%")
                         except Exception as e:
                             lines.append(f"  🚨 {s.signal}: {s.name} (자동 집행 실패: {e})")
                 else:
                     lines.append(f"  🚨 {s.signal}: {s.name} — {s.signal_reason}")
+                    if pf in cfg_by and s.signal in ("손절", "익절") and not s.error:
+                        decision_log.add(pf, s.signal, s.name, "알림만 (자동집행 정지 중)", s.signal_reason)
     except Exception as e:
         lines.append(f"(포트폴리오 점검 실패: {e})")
     # 손절·익절로 빈 자리는 같은 날 바로 채운다 (펀드설정 있는 계좌만)
@@ -220,6 +235,12 @@ def main() -> None:
         fund_lines = live_fund.process_rebalances(dry=args.dry)
     except Exception as e:
         fund_lines = [f"(펀드 리밸런싱 실패: {e})"]
+    # ETF 배분 계좌 비중 맞춤 (반반: 해가 바뀔 때 / 강한 쪽: 달이 바뀔 때만 실행됨)
+    try:
+        from agents import etf_alloc
+        fund_lines = fund_lines + etf_alloc.process(dry=args.dry)
+    except Exception as e:
+        fund_lines = fund_lines + [f"(ETF 배분 점검 실패: {e})"]
     fund_text = "\n".join(fund_lines)
 
     # 펀드 기준가(NAV) 일별 기록 — 신호 집행·리밸런싱 반영 후 스냅샷
@@ -228,6 +249,13 @@ def main() -> None:
         nav_text = "\n".join(_lf.record_navs(dry=args.dry))
     except Exception as e:
         nav_text = f"(기준가 기록 실패: {e})"
+
+    # 판단 기록 저장 (앱의 "왜 이렇게 판단했나"가 읽는다)
+    try:
+        from agents import decision_log
+        decision_log.flush(dry=args.dry)
+    except Exception:
+        pass
 
     sc_text = screener_section(track_rows)
 

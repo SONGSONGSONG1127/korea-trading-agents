@@ -84,13 +84,18 @@ def _spreadsheet():
     return gc.open_by_key(st.secrets["GSHEET_ID"])
 
 
-def _get_worksheet(portfolio: str = DEFAULT_PORTFOLIO):
-    """포트폴리오 이름으로 워크시트 반환. 없으면 새로 생성."""
+def _get_worksheet(portfolio: str = DEFAULT_PORTFOLIO, create: bool = True):
+    """포트폴리오 이름으로 워크시트 반환. 없으면 새로 생성 (create=False면 오류).
+
+    읽기만 하는 경로는 create=False — 구글 시트에서 탭 이름을 직접 바꾼 계좌를 설정에 남은
+    옛 이름으로 읽다가 빈 탭을 새로 만들어, 보유 종목이 사라진 것처럼 보이던 문제를 막는다."""
     import gspread
     sh = _spreadsheet()
     try:
         ws = sh.worksheet(portfolio)
     except gspread.WorksheetNotFound:
+        if not create:
+            raise
         ws = sh.add_worksheet(title=portfolio, rows=500, cols=10)
         ws.update(values=[HEADER], range_name="A1")
         return ws
@@ -168,8 +173,8 @@ def delete_portfolio(name: str) -> None:
 # ── 포지션 CRUD ───────────────────────────────────────────────────────────
 
 def load_positions(portfolio: str = DEFAULT_PORTFOLIO) -> list[Position]:
-    """해당 계좌의 포지션 목록 로드."""
-    ws = _get_worksheet(portfolio)
+    """해당 계좌의 포지션 목록 로드. 탭이 없으면 만들지 않고 오류를 낸다."""
+    ws = _get_worksheet(portfolio, create=False)
     records = ws.get_all_records()
     positions = []
     for r in records:

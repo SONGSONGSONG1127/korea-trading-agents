@@ -19,7 +19,7 @@ import pandas as pd
 
 CONFIG_SHEET = "_펀드설정"
 CONFIG_HEADER = ["계좌", "시장", "종목수", "리밸주기", "비중방식", "개시일", "최종리밸일",
-                "초기자본", "현금", "레짐반영", "최소비중"]
+                "초기자본", "현금", "레짐반영", "최소비중", "자동집행"]
 NAV_SHEET = "_기준가"
 NAV_HEADER = ["날짜", "계좌", "평가액", "현금", "NAV", "기준가"]
 _COST = 0.003
@@ -33,10 +33,12 @@ def _config_ws():
     try:
         ws = sh.worksheet(CONFIG_SHEET)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=CONFIG_SHEET, rows=100, cols=12)
+        ws = sh.add_worksheet(title=CONFIG_SHEET, rows=100, cols=len(CONFIG_HEADER))
         ws.update(values=[CONFIG_HEADER], range_name="A1")
         return ws
     if ws.row_values(1) != CONFIG_HEADER:
+        if ws.col_count < len(CONFIG_HEADER):
+            ws.add_cols(len(CONFIG_HEADER) - ws.col_count)
         ws.update(values=[CONFIG_HEADER], range_name="A1")
     return ws
 
@@ -44,11 +46,30 @@ def _config_ws():
 def save_config(account: str, market: str, n_stocks: int,
                 rebalance_days: int, weighting: str, start_date: str,
                 capital: float = 0, cash: float = 0,
-                regime: bool = False, floor: float = 0.0) -> None:
+                regime: bool = False, floor: float = 0.0, auto: bool = True) -> None:
     _config_ws().append_row([account, market, n_stocks, rebalance_days,
                              weighting, start_date, start_date,
                              round(float(capital), 2), round(float(cash), 2),
-                             "Y" if regime else "", round(float(floor), 2)])
+                             "Y" if regime else "", round(float(floor), 2),
+                             "Y" if auto else "N"])
+
+
+def auto_on(cfg: dict | None, account: str = "") -> bool:
+    """자동집행 여부. 설정의 '자동집행' 칸(Y/N)이 우선 — 계좌 이름과 무관.
+    칸이 비어 있는 예전 계좌와 설정이 없는 계좌는 종전 규칙(이름이 모의/펀드로 시작)."""
+    v = str((cfg or {}).get("자동집행") or "").strip().upper()
+    if v in ("Y", "N"):
+        return v == "Y"
+    return str(account or (cfg or {}).get("계좌") or "").startswith(("모의", "펀드"))
+
+
+def set_auto(account: str, on: bool) -> bool:
+    ws = _config_ws()
+    i = _find_account_row(ws, account)
+    if not i:
+        return False
+    ws.update_cell(i, CONFIG_HEADER.index("자동집행") + 1, "Y" if on else "N")
+    return True
 
 
 def regime_setting(cfg: dict) -> tuple[bool, float]:
@@ -181,24 +202,30 @@ def _buy_new(account: str, market: str, n_stocks: int, n_new: int, budget: float
             _i = _ol.industry(h)
             if _i:
                 ind_count[_i] = ind_count.get(_i, 0) + 1
-    for r in sr["rows"]:
+    from . import decision_log
+    for _rk, r in enumerate(sr["rows"], 1):
         if len(entries) >= n_new:
             break
         c = r["code"]
         if c in held or c in exclude or c not in data:
             continue
-        if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
-            continue
         name = meta.get(c, {}).get("name", c)
+        if sum(1 for h in held if _corr(c, h) > _CORR_CAP) > 1:
+            decision_log.add(account, "편입 보류", name, "제외",
+                             f"순위 {_rk}위지만 보유 종목 2개 이상과 같이 움직임(상관 {_CORR_CAP} 초과)")
+            continue
         _ind = _ol.industry(c) if ind_cap else ""
         if _ind and ind_count.get(_ind, 0) >= ind_cap:
             ind_out.append(name)
+            decision_log.add(account, "편입 보류", name, "제외",
+                             f"순위 {_rk}위지만 같은 업종 보유 한도({ind_cap}개) 초과")
             continue
         if _ol is not None:
             # 이익 급감·적자 전환 종목은 신규 편입하지 않는다 (추천 생성기와 동일 규칙)
             _sev, _why = _ol.earnings_check(c)
             if _sev:
                 trap.append(name)
+                decision_log.add(account, "편입 보류", name, "제외", f"순위 {_rk}위지만 이익 급감 — {_why}")
                 continue
         price = float(data[c]["close"].iloc[-1])
         if dry and budget <= 0:
@@ -218,6 +245,9 @@ def _buy_new(account: str, market: str, n_stocks: int, n_new: int, budget: float
             )
             spent += qty * price * (1 + _COST)
         entries.append(f"{name} x{qty}" if qty else name)
+        decision_log.add(account, "편입", name, f"매수 {qty}주" if qty else "매수 후보",
+                         f"순위 {_rk}위 (종합점수 {float(r.get('composite') or 0):+.2f}) · 종가 {price:,.0f}"
+                         " · 동행·업종·이익 관문 통과")
         held.add(c)
         if _ind:
             ind_count[_ind] = ind_count.get(_ind, 0) + 1
@@ -243,7 +273,9 @@ def refill_after_exits(sold: dict[str, list[dict]], dry: bool = False) -> list[s
     cache: dict[str, tuple] = {}
     for account, items in sold.items():
         cfg = configs.get(account)
-        if not cfg or not items:
+        if not cfg or not items or str(cfg.get("비중방식") or "").startswith("배분:"):
+            continue
+        if not auto_on(cfg, account):
             continue
         market = str(cfg.get("시장", "KR"))
         try:
@@ -326,6 +358,8 @@ def process_rebalances(dry: bool = False) -> list[str]:
     data_cache: dict[str, tuple] = {}  # market -> (data, bench, meta, ranked)
 
     for cfg in configs:
+        if str(cfg.get("비중방식") or "").startswith("배분:"):
+            continue   # ETF 배분 계좌 — etf_alloc.process가 따로 관리
         account = str(cfg.get("계좌", ""))
         market = str(cfg.get("시장", "KR"))
         try:
@@ -349,6 +383,9 @@ def process_rebalances(dry: bool = False) -> list[str]:
         elapsed = _trading_days_since(last, bench)
         if elapsed < rebal_days:
             continue  # 아직 주기 미도래
+        if not auto_on(cfg, account):
+            lines.append(f"🏦 *{account}* 리밸런싱 주기 도래 ({elapsed}거래일) — 자동집행 정지 중이라 실행하지 않음")
+            continue
 
         try:
             positions = portfolio_agent.load_positions(account)
@@ -381,6 +418,10 @@ def process_rebalances(dry: bool = False) -> list[str]:
                 sig.signal = "리밸런싱 편출"
                 sig.signal_reason = f"랭크 {rank_pos.get(p.code, '유니버스 밖')} — 버퍼({buffer_rank}) 이탈"
                 t = portfolio_agent.close_position(sig, portfolio=account, cost_rate=_COST)
+                from . import decision_log
+                decision_log.add(account, "리밸런싱", p.name, f"매도 {p.quantity}주",
+                                 f"순위가 {rank_pos.get(p.code, '종목군 밖')}위로 밀려 유지 기준({buffer_rank}위 이내) 이탈"
+                                 f" · 손익 {t['ret']:+.1f}%")
                 proceeds += t["sell_px"] * p.quantity
                 exit_names.append(f"{p.name} {t['ret']:+.1f}%")
             except Exception as e:
@@ -437,6 +478,10 @@ def process_rebalances(dry: bool = False) -> list[str]:
             _update_last_rebal(account, today)
 
         tag = "[dry] " if dry else ""
+        if keep_codes:
+            from . import decision_log
+            decision_log.add(account, "리밸런싱", f"{len(keep_codes)}종목", "유지",
+                             f"순위가 유지 기준({buffer_rank}위 이내)에 있음")
         lines.append(f"🏦 *{account}* {tag}리밸런싱 ({elapsed}거래일 경과)")
         lines.append(f"   편출: {', '.join(exit_names) or '없음 (전원 버퍼 내 유지)'}")
         if entry_names:
@@ -543,7 +588,9 @@ def record_navs(dry: bool = False) -> list[str]:
             cash = 0.0
         try:
             positions = portfolio_agent.load_positions(account)
-        except Exception:
+        except Exception as e:
+            lines.append(f"  {account}: 계좌 탭을 읽지 못해 건너뜀 ({type(e).__name__}) — "
+                         "시트에서 탭 이름을 직접 바꿨다면 앱의 ⚙️ 계좌 관리에서 바꿔 주세요")
             continue
 
         ev, n_miss = 0.0, 0

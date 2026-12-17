@@ -29,7 +29,7 @@ def _ws():
 
 def record(dry: bool = False) -> list[str]:
     """전 계좌 KR 보유 종목 스냅샷 기록. 반환: 브리핑용 경고 라인."""
-    from . import fundamental_agent, portfolio_agent
+    from . import etf_alloc, fundamental_agent, portfolio_agent
 
     today = datetime.now(KST).strftime("%Y-%m-%d")
     held: dict[str, str] = {}
@@ -38,7 +38,7 @@ def record(dry: bool = False) -> list[str]:
             if getattr(p, "market", "KR") == "US":
                 continue
             code = str(p.code).zfill(6)
-            if code.isdigit():
+            if code.isdigit() and code not in etf_alloc.CODES:
                 held.setdefault(code, p.name)
     if not held:
         return []
