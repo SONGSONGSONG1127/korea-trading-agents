@@ -8,6 +8,7 @@ workflow_dispatch 를 호출해 즉시 실행시킨다. 실행 자체는 지금�
 
   python scripts/trigger.py daily-alert       # 아침 브리핑
   python scripts/trigger.py intraday-watch    # 장중 감시 (장외 시간이면 호출 생략)
+  python scripts/trigger.py broker-sync       # 증권사 주문 실행기 (평일 09:12, 장부 → 실제 계좌)
   python scripts/trigger.py --install         # 작업 스케줄러 등록
   python scripts/trigger.py --uninstall       # 등록 해제
 
@@ -23,8 +24,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / ".cache" / "trigger.log"
-WORKFLOWS = {"daily-alert": "daily-alert.yml", "intraday-watch": "intraday-watch.yml"}
-TASKS = ("KTA-briefing", "KTA-intraday")
+WORKFLOWS = {"daily-alert": "daily-alert.yml", "intraday-watch": "intraday-watch.yml",
+             "broker-sync": "broker-sync.yml"}
+TASKS = ("KTA-briefing", "KTA-intraday", "KTA-broker", "KTA-remote")
 _NOWIN = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -87,6 +89,7 @@ def install() -> None:
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else sys.executable)
     me = str(Path(__file__).resolve())
+    remote = str(Path(__file__).resolve().with_name("remote.py"))
     script = f"""
 $ErrorActionPreference = 'Stop'
 $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
@@ -101,6 +104,12 @@ $us = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $days -At 23:35
 $us.Repetition = (New-ScheduledTaskTrigger -Once -At 23:35 -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Hours 6 -Minutes 40)).Repetition
 $set2 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 Register-ScheduledTask -TaskName 'KTA-intraday' -Action $a2 -Trigger $kr,$us -Settings $set2 -Description 'K-TradingAgents 장중 감시 실행 요청' -Force | Out-Null
+$a3 = New-ScheduledTaskAction -Execute '{exe}' -Argument '"{me}" broker-sync' -WorkingDirectory '{ROOT}'
+$t3 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $days -At 09:12
+Register-ScheduledTask -TaskName 'KTA-broker' -Action $a3 -Trigger $t3 -Settings $set -Description 'K-TradingAgents 증권사 주문 실행 요청' -Force | Out-Null
+$a4 = New-ScheduledTaskAction -Execute '{exe}' -Argument '"{remote}"' -WorkingDirectory '{ROOT}'
+$t4 = New-ScheduledTaskTrigger -Once -At 00:00 -RepetitionInterval (New-TimeSpan -Minutes 3)
+Register-ScheduledTask -TaskName 'KTA-remote' -Action $a4 -Trigger $t4 -Settings $set2 -Description 'K-TradingAgents 텔레그램 리모컨 명령 처리' -Force | Out-Null
 'ok'
 """
     r = _ps(script)

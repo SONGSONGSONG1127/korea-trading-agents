@@ -47,7 +47,7 @@ def flush(dry: bool = False) -> int:
         return 0
 
 
-def load(account: str, limit: int = 60) -> list[dict]:
+def load(account: str | None, limit: int = 60) -> list[dict]:
     """계좌의 최근 판단 기록 (최신이 먼저)."""
     import gspread
     from .portfolio_agent import _spreadsheet
@@ -55,5 +55,6 @@ def load(account: str, limit: int = 60) -> list[dict]:
         rows = _spreadsheet().worksheet(SHEET).get_all_records()
     except gspread.WorksheetNotFound:
         return []
-    rows = [r for r in rows if str(r.get("계좌")) == account]
+    if account:
+        rows = [r for r in rows if str(r.get("계좌")) == account]
     return rows[::-1][:limit]

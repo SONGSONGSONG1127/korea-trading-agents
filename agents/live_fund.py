@@ -63,6 +63,16 @@ def auto_on(cfg: dict | None, account: str = "") -> bool:
     return str(account or (cfg or {}).get("계좌") or "").startswith(("모의", "펀드"))
 
 
+def set_field(account: str, column: str, value) -> bool:
+    """펀드설정의 한 칸을 바꾼다 (column은 CONFIG_HEADER의 이름)."""
+    ws = _config_ws()
+    i = _find_account_row(ws, account)
+    if not i:
+        return False
+    ws.update_cell(i, CONFIG_HEADER.index(column) + 1, value)
+    return True
+
+
 def set_auto(account: str, on: bool) -> bool:
     ws = _config_ws()
     i = _find_account_row(ws, account)

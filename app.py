@@ -13,7 +13,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from agents import (backdata_agent, backtest, chart_tutor, community, decision_log, discount_agent, etf_alloc,
+from agents import (backdata_agent, backtest, broker_sync, chart_tutor, community, decision_log, discount_agent,
+                    etf_alloc,
                     fund_agent,
                     fundamental_agent, live_fund, market_brief, news_agent, portfolio_agent,
                     recommend_agent, regime, scoring, screener, stock_search, strategy_agent,
@@ -86,6 +87,7 @@ MODE_FUND      = "🏦 펀드 시뮬레이션"
 MODE_DISCOUNT  = "💎 할인찬스"
 MODE_GURU      = "🎩 귀재의 추천"
 MODE_TRACK     = "📜 트랙레코드"
+MODE_REAL      = "🏢 실전투자"
 
 ss = st.session_state
 
@@ -184,7 +186,7 @@ with st.sidebar:
         st.title("🇺🇸 USA-TradingAgents")
         st.caption("멀티 에이전트 미국 주식 분석 (S&P500) v1")
 
-    mode = st.radio("모드", [MODE_DETAIL, MODE_SCREEN, MODE_PORTFOLIO, MODE_BACKDATA,
+    mode = st.radio("모드", [MODE_DETAIL, MODE_SCREEN, MODE_PORTFOLIO, MODE_REAL, MODE_BACKDATA,
                             MODE_FUND, MODE_DISCOUNT, MODE_GURU, MODE_TRACK], key="mode")
     st.caption("💡 투자금만 넣으면 종목·수량 자동 구성 → 💼 포트폴리오 → ✨ 추천 만들기")
     # 수동 모드 전환 시 '돌아가기' 목적지 무효화 (버튼 점프 직후 rerun은 예외)
@@ -364,6 +366,10 @@ with st.sidebar:
             "저PER × 재무건전성(F-Score) × 안전마진(52주 할인+바닥 안정화) 조합. "
             "근거: Piotroski(2000), Fama-French(1992). 소요 1~2분."
         )
+    elif mode == MODE_REAL:
+        scan_btn = False
+        run_btn  = False
+        st.caption("실제 계좌 운용 — 설계·판단·집행·감시를 한 곳에서. 모의 계좌와는 별개입니다.")
     else:  # MODE_TRACK
         scan_btn = False
         run_btn  = False
@@ -2316,8 +2322,7 @@ elif mode == MODE_PORTFOLIO:
                 + ("비중 점검" if _is_alloc else "손절·익절, 빈자리 대체 편입, 4주 리밸런싱")
                 + ("을 이 장부에 반영하고 텔레그램으로 알립니다." if _auto_now
                    else "을 하지 않고 신호 알림만 보냅니다."))
-            sw1.caption("증권사 연동 전이라 실제 주문은 나가지 않습니다. 장부가 먼저 바뀌므로 실제 계좌는 "
-                        "텔레그램 내용을 보고 직접 맞춰야 합니다.")
+            sw1.caption("모의 장부입니다 — 실제 주문은 나가지 않습니다. 실제 계좌 운용은 🏢 실전투자에서 따로 합니다.")
             if sw2.button("⏸️ 자동집행 정지" if _auto_now else "▶️ 자동집행 시작",
                           key=f"auto_sw_{selected_pf}", type="secondary" if _auto_now else "primary",
                           use_container_width=True):
@@ -3132,6 +3137,272 @@ elif mode == MODE_DISCOUNT:
                     st.caption(f"- **{e['name']}**({e['code']}): {e['reason']}")
     else:
         st.info("왼쪽 사이드바에서 조건을 정하고 **할인찬스 탐색** 버튼을 눌러주세요.")
+
+elif mode == MODE_REAL:
+    from agents import kis as kis_api, real_fund
+    st.title("🏢 실전투자")
+    st.caption("실제 증권 계좌를 독립적으로 운용합니다 — 설계 → 판단 → 집행 → 감시. "
+               "모의 계좌(💼 포트폴리오)·아침 브리핑과는 별개이며, 기준은 항상 증권사의 실제 잔고입니다.")
+
+    @st.cache_data(ttl=30, show_spinner=False)
+    def _rf_cfg() -> dict:
+        try:
+            return {**real_fund.cfg(fresh=True), "live_sw": broker_sync.setting("실전주문").upper() == "Y", "err": ""}
+        except Exception as e:
+            return {"rule": "", "auto": False, "start": "", "start_nav": 0.0, "last": "", "halt": True,
+                    "live_sw": False, "err": type(e).__name__}
+
+    @st.cache_data(ttl=60, show_spinner=False)
+    def _rf_logs() -> dict:
+        out = {}
+        for k, fn in (("orders", lambda: broker_sync.load_orders(real_fund.ACCOUNT, limit=100)),
+                      ("decisions", lambda: decision_log.load(real_fund.ACCOUNT, limit=100)),
+                      ("settings", lambda: [r for r in decision_log.load("전체", limit=30)]),
+                      ("nav", real_fund.load_nav)):
+            try:
+                out[k] = fn()
+            except Exception:
+                out[k] = []
+        return out
+
+    def _rf_refresh(keep_snap: bool = False) -> None:
+        _rf_cfg.clear(); _rf_logs.clear(); _decisions.clear()
+        if not keep_snap:
+            ss.pop("rf_judge", None)
+
+    def _rf_set(label: str, action: str, fn) -> None:
+        """스위치 변경 + 기록. 사용자가 버튼을 눌렀을 때만 호출된다."""
+        try:
+            fn()
+            decision_log.add("전체", "설정", label, action, "실전투자 화면에서 사용자가 변경")
+            decision_log.flush()
+            _rf_refresh(); st.rerun()
+        except Exception as e:
+            st.error(f"변경 실패: {e}")
+
+    _rc = _rf_cfg()
+    _master = broker_sync.master_lock()
+    _live = (_master == "Y") or (_master == "" and _rc["live_sw"])
+    _has_key = kis_api.configured("real")
+    if _rc["err"]:
+        st.error(f"설정 시트를 읽지 못했습니다 ({_rc['err']}) — 안전을 위해 정지 상태로 취급합니다.")
+    if not _has_key:
+        st.warning("한국투자증권 실전 키가 없습니다 (secrets의 KIS_REAL_APP_KEY · KIS_REAL_APP_SECRET · KIS_REAL_ACCOUNT).")
+
+    hb1, hb2 = st.columns([1, 3])
+    if hb1.button("🔄 실제 잔고로 판단 새로고침", key="rf_refresh", disabled=not _has_key, use_container_width=True):
+        with st.spinner("증권사 조회 중... (5~10초)"):
+            ss["rf_judge"] = {**real_fund.judge(), "at": pd.Timestamp.now().strftime("%H:%M:%S")}
+    _j = ss.get("rf_judge")
+    hb2.caption(f"조회 시각 {_j['at']} — 조회만 하며 주문은 내지 않습니다." if _j
+                else "버튼을 누르면 실제 잔고를 읽어 오늘의 판단을 계산합니다 (조회만, 주문 없음).")
+    if _j and _j.get("error"):
+        st.error(_j["error"])
+
+    tb_now, tb_design, tb_judge, tb_exec, tb_watch = st.tabs(["📊 현황", "📐 설계", "🧠 판단", "📤 집행", "🛡️ 감시"])
+
+    # ── 현황 ───────────────────────────────────────────────────────────
+    with tb_now:
+        _on_all = bool(_rc["rule"]) and _rc["auto"] and _live and not _rc["halt"]
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("운용 규칙", {"half": "반반 보유", "mom12": "12개월 모멘텀"}.get(_rc["rule"], "미설정"))
+        s2.metric("자동집행", "🟢 가동" if _rc["auto"] else "⏸️ 정지")
+        s3.metric("실전 주문", "🔓 열림" if _live else "🔒 잠김")
+        s4.metric("비상 정지", "🛑 켜짐" if _rc["halt"] else "꺼짐")
+        if _on_all:
+            st.success("자동 운용 중 — 평일 09:12에 판단하고, 주문이 필요한 날에만 주문합니다.")
+        else:
+            _need = [t for t, ok in (("📐 설계에서 운용 규칙 정하기", bool(_rc["rule"])),
+                                     ("🛡️ 감시에서 자동집행 시작", _rc["auto"]),
+                                     ("🛡️ 감시에서 실전 주문 잠금 해제", _live),
+                                     ("🛡️ 감시에서 비상 정지 해제", not _rc["halt"])) if not ok]
+            st.info("지금은 주문이 나가지 않습니다. 남은 일: " + " → ".join(_need))
+        if _j and not _j.get("error"):
+            n1, n2, n3 = st.columns(3)
+            n1.metric("운용자산", f"{_j['base']:,.0f}",
+                      f"{_j['base'] / _rc['start_nav'] - 1:+.2%} (개시 대비)" if _rc["start_nav"] else None)
+            n2.metric("예수금 (D+2)", f"{_j['cash']:,.0f}")
+            n3.metric("오늘의 판단", _j["trigger"] or "보유 유지")
+            _held = [r for r in _j["rows"] if r["보유"]]
+            if _held:
+                st.dataframe(pd.DataFrame(_held)[["종목", "보유", "평균단가", "현재가", "평가액", "수익률%",
+                                                  "현재 비중%", "목표 비중%"]],
+                             hide_index=True, use_container_width=True)
+            else:
+                st.caption("보유 중인 운용 ETF가 없습니다.")
+        _nav = _rf_logs()["nav"]
+        if len(_nav) >= 2:
+            _nd = pd.DataFrame(_nav)
+            _nd["날짜"] = pd.to_datetime(_nd["날짜"])
+            _b0 = _nd.iloc[0]
+            _fig = go.Figure()
+            _fig.add_scatter(x=_nd["날짜"], y=_nd["운용자산"] / _b0["운용자산"] * 100, name="실전투자")
+            if _b0["KODEX200"]:
+                _fig.add_scatter(x=_nd["날짜"], y=_nd["KODEX200"] / _b0["KODEX200"] * 100, name="KODEX 200",
+                                 line=dict(dash="dot"))
+            _fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="개시일 = 100")
+            st.plotly_chart(_fig, use_container_width=True)
+            st.caption("입금·출금이 있으면 그만큼 선이 어긋납니다 (입출금 보정은 하지 않습니다).")
+        elif _rc["start"]:
+            st.caption(f"개시일 {_rc['start']} · 기준가 기록이 이틀 이상 쌓이면 추이 그래프가 나옵니다.")
+
+    # ── 설계 ───────────────────────────────────────────────────────────
+    with tb_design:
+        st.markdown("**운용 규칙** — 과거 검증(2007~2026, 실제 ETF 가격·분배금·비용·세금 반영)을 통과한 것만 고를 수 있습니다.")
+        st.dataframe(pd.DataFrame([
+            {"규칙": "반반 보유 (연 1회 비중 맞춤)", "연 수익률(세후)": "10.8%", "최대 낙폭": "-40%",
+             "6개월 뒤 KOSPI보다 나았던 비율": "61%", "6개월 뒤 손실이던 비율": "26%",
+             "조건을 바꿨을 때": "결과가 비슷하게 유지됨"},
+            {"규칙": "12개월 강한 쪽 보유 (월 1회 점검)", "연 수익률(세후)": "12.2%", "최대 낙폭": "-51%",
+             "6개월 뒤 KOSPI보다 나았던 비율": "53%", "6개월 뒤 손실이던 비율": "29%",
+             "조건을 바꿨을 때": "기준 기간에 따라 9.0~14.5%로 흔들림"}]),
+            hide_index=True, use_container_width=True)
+        st.caption("과거 성과가 앞으로를 보장하지 않습니다. 두 규칙 모두 -40% 이상 떨어진 구간이 있었습니다. "
+                   "종목 고르기 규칙 7가지는 검증을 통과하지 못해 목록에 없습니다.")
+        _rules = list(etf_alloc.RULES)
+        _pick = st.radio("운용 규칙", _rules, index=_rules.index(_rc["rule"]) if _rc["rule"] in _rules else 0,
+                         format_func=lambda r: etf_alloc.RULES[r], key="rf_rule_pick", horizontal=True)
+        if st.button("이 규칙으로 저장", key="rf_rule_save", disabled=_pick == _rc["rule"]):
+            _rf_set("운용 규칙", etf_alloc.RULES[_pick], lambda: real_fund.set_rule(_pick))
+        st.markdown(
+            f"- **운용 금액**: 따로 정하지 않습니다. 매번 실제 계좌의 **예수금 + 운용 ETF 평가액** 전체를 기준으로 계산합니다.\n"
+            f"- **운용 대상**: KODEX 200(069500), TIGER 미국S&P500(360750). 다른 보유 종목은 건드리지 않습니다.\n"
+            f"- **주문이 나가는 날**: 최초 편입, 정기 점검일, 예수금이 운용자산의 {real_fund.CASH_TRIGGER:.0%}를 넘을 때(추가 입금·분배금).\n"
+            f"- **남겨 두는 현금**: 약 {real_fund.BUFFER:.0%} (지정가 여유와 수수료 몫).\n"
+            f"- **손절·익절**: 없습니다. 검증한 규칙에 없던 동작은 넣지 않았습니다.\n"
+            f"- **개시일**: {_rc['start'] or '아직 시작 전'} · **마지막 점검**: {_rc['last'] or '—'} · "
+            f"**다음 점검**: {real_fund.next_check(_rc['rule'], _rc['last']) if _rc['rule'] else '—'}")
+
+    # ── 판단 ───────────────────────────────────────────────────────────
+    with tb_judge:
+        if not _j or _j.get("error"):
+            st.caption("위의 '실제 잔고로 판단 새로고침'을 누르면 오늘의 판단이 나옵니다.")
+        else:
+            st.markdown(f"### {_j['trigger'] or '보유 유지'}")
+            st.write(_j["why"] or "운용 규칙이 정해지지 않아 판단할 수 없습니다.")
+            for _n in _j["notes"]:
+                st.caption(f"ℹ️ {_n}")
+            st.dataframe(pd.DataFrame(_j["rows"])[["종목", "현재가", "보유", "미체결", "현재 비중%", "목표 비중%",
+                                                    "목표 수량", "주문"]],
+                         hide_index=True, use_container_width=True)
+            st.caption(f"운용자산 {_j['base']:,.0f} = 예수금 {_j['cash']:,.0f} + 운용 ETF 평가액. "
+                       "주문 칸: +는 매수, −는 매도 수량 (0이면 오늘 주문 없음).")
+        _dl = _rf_logs()["decisions"]
+        st.markdown(f"**판단·집행 기록** ({len(_dl)}건)")
+        if _dl:
+            st.dataframe(pd.DataFrame(_dl).drop(columns=["계좌"], errors="ignore"), hide_index=True,
+                         use_container_width=True)
+        else:
+            st.caption("아직 기록이 없습니다. 자동 실행이 돌면 매일 한 줄씩 쌓입니다.")
+
+    # ── 집행 ───────────────────────────────────────────────────────────
+    with tb_exec:
+        if not _j or _j.get("error"):
+            st.caption("위의 '실제 잔고로 판단 새로고침'을 누르면 주문 계획이 나옵니다.")
+        else:
+            if _j["orders"]:
+                st.dataframe(pd.DataFrame([
+                    {"구분": real_fund.SIDE[o["side"]], "종목": o["name"], "수량": o["qty"],
+                     "기준가": round(o["ref"]), "주문가": o.get("limit", "시장가"), "금액(약)": round(o["amount"])}
+                    for o in _j["orders"]]), hide_index=True, use_container_width=True)
+                st.caption("매수는 현재가 +1.5% 지정가, 매도는 시장가입니다. 매수 수량은 주문가능금액에 맞춰 줄어들 수 있습니다.")
+            else:
+                st.success("오늘 낼 주문이 없습니다.")
+            for _s in _j["skipped"]:
+                st.warning(f"보류: {real_fund.SIDE[_s['side']]} {_s['name']} {_s['qty']}주 — {_s['why']}")
+            if _j["blocked"]:
+                st.info("주문 안 나감 — " + " · ".join(_j["blocked"]))
+            elif _j["orders"]:
+                _ok = st.checkbox("위 주문을 실제 계좌로 지금 내는 것을 확인했습니다", key="rf_ok")
+                if st.button("📤 지금 주문 실행", type="primary", disabled=not _ok, key="rf_go"):
+                    try:
+                        with st.spinner("주문 중... (20초쯤 걸립니다)"):
+                            _fresh = real_fund.judge()
+                            _res = real_fund.execute(_fresh)
+                            try:
+                                real_fund.record_nav(_fresh)
+                            except Exception:
+                                pass
+                            decision_log.flush()
+                        ss["rf_last_result"] = "\n".join(_res) or "주문 없음 — " + (" · ".join(_fresh["blocked"]) or "계획이 바뀜")
+                        _rf_refresh()
+                    except Exception as e:
+                        ss["rf_last_result"] = f"주문 실패: {e}"
+            if ss.get("rf_last_result"):
+                st.text(ss["rf_last_result"])
+        _ol = _rf_logs()["orders"]
+        st.markdown(f"**주문 기록** ({len(_ol)}건)")
+        if _ol:
+            st.dataframe(pd.DataFrame(_ol).drop(columns=["계좌", "환경"], errors="ignore"), hide_index=True,
+                         use_container_width=True)
+        else:
+            st.caption("주문 기록이 없습니다.")
+
+    # ── 감시 ───────────────────────────────────────────────────────────
+    with tb_watch:
+        w1, w2, w3 = st.columns(3)
+        with w1.container(border=True):
+            st.markdown("**▶️ 자동집행**")
+            st.caption("켜면 평일 09:12 실행이 판단대로 주문합니다.")
+            if st.button("⏸️ 정지" if _rc["auto"] else "▶️ 시작", key="rf_auto", use_container_width=True,
+                         disabled=not _rc["rule"] and not _rc["auto"]):
+                _rf_set("자동집행", "정지" if _rc["auto"] else "시작", lambda: real_fund.set_auto(not _rc["auto"]))
+            if not _rc["rule"]:
+                st.caption("먼저 📐 설계에서 규칙을 정하세요.")
+        with w2.container(border=True):
+            st.markdown("**🔐 실전 주문 잠금**")
+            st.caption("잠겨 있으면 어떤 경로로도 주문이 나가지 않습니다.")
+            if _master:
+                st.caption(f"secrets의 KIS_LIVE_ORDERS = \"{_master}\" 로 고정돼 여기서 바꿀 수 없습니다.")
+            elif _live:
+                if st.button("🔒 지금 잠그기", key="rf_lock", type="primary", use_container_width=True):
+                    _rf_set("실전 주문", "잠금", lambda: broker_sync.set_live(False))
+            else:
+                with st.popover("🔓 잠금 해제", use_container_width=True):
+                    st.caption("해제하면 실제 계좌로 **실제 주문**이 나갈 수 있습니다.")
+                    _word = _APP_PASS or "해제"
+                    _typed = st.text_input("접속 코드를 다시 입력" if _APP_PASS else "'해제'라고 입력",
+                                           type="password" if _APP_PASS else "default", key="rf_unlock_pw")
+                    if st.button("실전 주문 잠금 해제", key="rf_unlock", disabled=_typed != _word):
+                        _rf_set("실전 주문", "잠금 해제", lambda: broker_sync.set_live(True))
+        with w3.container(border=True):
+            st.markdown("**🛑 비상 정지**")
+            st.caption("모든 주문을 즉시 막습니다. 텔레그램 `정지`와 같습니다.")
+            if st.button("🟢 해제" if _rc["halt"] else "🛑 켜기", key="rf_halt", use_container_width=True,
+                         type="secondary" if _rc["halt"] else "primary"):
+                _rf_set("비상 정지", "해제" if _rc["halt"] else "켜짐", lambda: broker_sync.set_halt(not _rc["halt"]))
+        _lim = (_j or {}).get("limits")
+        st.markdown(
+            "**주문 한도** — " + (f"1건 {_lim['order']:,.0f}원 · 하루 {_lim['daily']:,.0f}원 · 오늘 사용 {_lim['used']:,.0f}원"
+                              if _lim else "1건 300만원 · 하루 1,000만원 (기본값)")
+            + "  \n바꾸려면 secrets에 KIS_MAX_ORDER, KIS_MAX_DAILY 를 넣습니다.")
+        st.markdown("**점검**")
+        _warn = []
+        if _j and not _j.get("error"):
+            if _j["others"]:
+                _warn.append("운용 대상이 아닌 보유 종목이 있습니다: " + ", ".join(_j["others"]) + " (건드리지 않음)")
+            if any(r["미체결"] for r in _j["rows"]):
+                _warn.append("미체결 주문이 남아 있습니다 — 수량 계산에서 이미 빼고 있습니다.")
+            if _j["skipped"]:
+                _warn.append("한도 때문에 보류된 주문이 있습니다.")
+        _fails = [o for o in _rf_logs()["orders"][:10] if str(o.get("결과")) == "실패"]
+        if _fails:
+            _warn.append(f"최근 주문 중 실패 {len(_fails)}건 — 📤 집행의 주문 기록에서 메시지를 확인하세요.")
+        _navs = _rf_logs()["nav"]
+        if _rc["auto"] and _navs and (pd.Timestamp.now().normalize() - pd.Timestamp(str(_navs[-1]["날짜"]))).days > 4:
+            _warn.append(f"자동 실행 기록이 {_navs[-1]['날짜']} 이후로 없습니다 — 예약 실행이 돌고 있는지 확인하세요.")
+        for _w in _warn:
+            st.warning(_w)
+        if not _warn:
+            st.caption("이상 징후가 없습니다." if _j else "잔고를 새로고침하면 점검 결과가 나옵니다.")
+        st.markdown("**스위치 변경 이력**")
+        _sl = _rf_logs()["settings"]
+        if _sl:
+            st.dataframe(pd.DataFrame(_sl).drop(columns=["계좌", "구분"], errors="ignore"), hide_index=True,
+                         use_container_width=True)
+        else:
+            st.caption("변경 이력이 없습니다.")
+        st.caption("텔레그램 리모컨: 봇에게 `상태` · `정지` · `잠금` 을 보내면 됩니다. 여는 쪽은 이 화면에서만 됩니다.")
 
 elif mode == MODE_TRACK:
     _tmkt = ss.market
