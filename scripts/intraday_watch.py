@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -23,11 +24,14 @@ def main() -> None:
         print("장외 시간 — 스킵")
         return
 
+    # 알림(계좌·종목·신호)은 텔레그램으로만 보낸다. 공개 저장소의 실행 로그는 누구나 볼 수 있다
+    if not args.dry:
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # 조회에 실패한 종목 코드를 로그에 찍는다
     msg, n = intraday.run(dry=args.dry)
     if not msg:
         return
-    print(msg)
     if args.dry:
+        print(msg)
         print(f"[dry] 경보 {n}건 (발송 생략)")
         return
     from agents.notify import send_telegram
