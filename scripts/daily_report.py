@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -204,6 +205,8 @@ def main() -> None:
         print(f"{today} 브리핑은 이미 발송됨 — 스킵")
         return
     if not args.dry:
+        # yfinance는 조회에 실패한 종목 코드를 찍는다. 공개 저장소의 실행 로그에 남지 않게 끈다
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
         # 시작 시점에 먼저 표시 — 실행 중(수 분) 겹쳐 들어온 두 번째 실행도 막는다
         try:
             _run_ws().append_row([today, now.strftime("%H:%M"), ""])
