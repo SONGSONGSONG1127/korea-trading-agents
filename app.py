@@ -17,7 +17,7 @@ from agents import (backdata_agent, backtest, broker_sync, chart_tutor, communit
                     etf_alloc,
                     fund_agent,
                     fundamental_agent, live_fund, market_brief, news_agent, portfolio_agent,
-                    recommend_agent, regime, scoring, screener, stock_search, strategy_agent,
+                    recommend_agent, regime, risk_flags, scoring, screener, stock_search, strategy_agent,
                     technical_agent, track_record, us_data, us_fundamental, us_screener)
 
 st.set_page_config(
@@ -723,6 +723,38 @@ def render_fundamental(fund) -> None:
             st.dataframe(roe_df, hide_index=True, use_container_width=True)
 
 
+# ── 경고 표시 (보여 주기만 함: 점수·순위·매수·매도·주문에 쓰지 않음) ──────────
+def _risk_md(text: str) -> str:
+    """물결표(~) 두 개 사이가 취소선으로 바뀌지 않게 한다."""
+    return text.replace("~", "\\~")
+
+
+def render_risk_box(code: str) -> None:
+    """종목 하나의 경고 전체 문구"""
+    data = risk_flags.load()
+    v = risk_flags.view(code, data)
+    if v["level"] in ("strong", "surge"):
+        st.warning(_risk_md(v["text"]), icon="⚠️")
+        st.caption(risk_flags.footer(data))
+    else:
+        st.caption(_risk_md(f"{v['text']} {risk_flags.footer(data)}"))
+
+
+def risk_chip(code: str, data: dict) -> str:
+    """목록의 종목명 옆에 붙이는 짧은 표시(HTML)"""
+    v = risk_flags.view(code, data)
+    if v["level"] in ("strong", "surge"):
+        return (" <span style='background:rgba(249,168,37,0.25); border-radius:6px; padding:0 0.35rem; "
+                f"font-size:0.75rem; white-space:nowrap;'>⚠️ {v['label']}</span>")
+    return f" <span style='color:gray; font-size:0.75rem;'>{v['label']}</span>" if v["label"] else ""
+
+
+def render_risk_notes(items: list[tuple[str, str]], data: dict) -> None:
+    """목록 화면 아래의 경고 설명. items = [(종목코드, 종목명), ...]"""
+    for line in risk_flags.notes(items, data):
+        st.caption(_risk_md(line))
+
+
 def render_analysis(news, tech, fund, strat, comm=None):
     st.subheader(f"{news.stock_name} ({news.code})")
 
@@ -760,6 +792,7 @@ def render_analysis(news, tech, fund, strat, comm=None):
             + f" (기술 {strat.score100} vs 펀더멘탈 {strat.fund_score})")
     if badges:
         st.markdown(" · ".join(badges))
+    render_risk_box(news.code)
 
     st.markdown("### 🧠 Agent 4 — 최종 전략")
     left, right = st.columns([1, 2])
@@ -1594,6 +1627,7 @@ elif mode == MODE_GURU:
     _gp = ss.guru_picks.get(ss.market)
     if _gp:
         st.markdown(f"**{_gp['run_date']} 기준** · 유니버스 {_gp['n_universe']}종목 스캔")
+        _risk = risk_flags.load() if ss.market == "KR" else None    # 경고 표시는 국장 종목만
         _gcol1, _gcol2 = st.columns(2)
         for _gi, _gd in enumerate(_gp["gurus"]):
             with (_gcol1 if _gi % 2 == 0 else _gcol2):
@@ -1610,12 +1644,15 @@ elif mode == MODE_GURU:
                             else:
                                 _pc1.button("🔍", key=f"gp_{_gd['guru']}_{_pk['code']}",
                                             on_click=goto_detail, args=(_pk["code"],))
-                            _pc2.markdown(f"**{_pk['name']}** `{_pk['code']}`  \n"
+                            _pc2.markdown(f"**{_pk['name']}** `{_pk['code']}`"
+                                          f"{risk_chip(_pk['code'], _risk) if _risk else ''}  \n"
                                           f"<span style='color:gray; font-size:0.82rem'>{_pk['why']}</span>",
                                           unsafe_allow_html=True)
                     else:
                         st.caption("오늘은 이 조건을 만족하는 종목이 없습니다 — 억지로 뽑지 않습니다.")
                     st.caption(f"📐 선정 조건: {_gd['rule']}")
+        if _risk:
+            render_risk_notes([(_pk["code"], _pk["name"]) for _gd in _gp["gurus"] for _pk in _gd["picks"]], _risk)
         st.caption(
             "⚠️ 재미와 관점 환기용 규칙 기반 스크리닝입니다. 🔍를 눌러 종목분석으로 검증한 뒤 판단하세요. "
             "투자 권유가 아니며 최종 판단과 책임은 본인에게 있습니다."
@@ -1727,6 +1764,7 @@ elif mode == MODE_SCREEN:
                                      "커뮤니티", "매수가/손절", "상세", "📊", "💼"]):
             col.markdown(f"**{label}**")
 
+        _risk = risk_flags.load()
         for i, c in enumerate(final, 1):
             s = c.strat
             color = score_color(s.combined_score)
@@ -1742,7 +1780,8 @@ elif mode == MODE_SCREEN:
                 buzz = " · ".join(parts) or "-"
             cols = st.columns(widths)
             cols[0].markdown(f"<div class='rank-row'>{i}</div>", unsafe_allow_html=True)
-            cols[1].markdown(f"<div class='rank-row'><b>{c.name}</b> <span style='color:gray; font-size:0.8rem'>{c.code}</span></div>",
+            cols[1].markdown(f"<div class='rank-row'><b>{c.name}</b> <span style='color:gray; font-size:0.8rem'>{c.code}</span>"
+                             f"{risk_chip(c.code, _risk)}</div>",
                              unsafe_allow_html=True)
             cols[2].markdown(f"<div class='rank-row'>{c.tech.price:,.0f}</div>", unsafe_allow_html=True)
             cols[3].markdown(
@@ -1767,6 +1806,7 @@ elif mode == MODE_SCREEN:
                 ss.bt_open = None
 
         st.caption("합산 점수 = 기술 60% + 펀더멘탈 40%. 📊 백테스트 · 💼 포트폴리오 추가")
+        render_risk_notes([(c.code, c.name) for c in final], _risk)
 
         # ── 백테스트 패널 ────────────────────────────────────────────────
         if ss.bt_open:
@@ -3091,6 +3131,7 @@ elif mode == MODE_DISCOUNT:
             st.warning("조건을 통과한 종목이 없습니다. 1차 PER 컷을 높여보세요.")
         else:
             tbl = []
+            _risk = risk_flags.load()
             for r in dres["rows"]:
                 per_txt = f"{r['per']:.1f}" if r["per"] else "—"
                 if r["per"] and r["sector_per"]:
@@ -3098,6 +3139,7 @@ elif mode == MODE_DISCOUNT:
                     per_txt += f" ({rel:+.0f}%)"
                 tbl.append({
                     "종목":      f"{r['name']}({r['code']})",
+                    "경고":      "자료 없음" if "error" in _risk else risk_flags.view(r["code"], _risk)["label"],
                     "할인점수":   r["score"],
                     "밸류":      f"{r['val_score']}/50",
                     "품질":      f"{r['qual_score']}/30",
@@ -3111,16 +3153,20 @@ elif mode == MODE_DISCOUNT:
                     "이익 방향":  f"{r.get('direction', 0):+d}",
                     "실적 신호":  r.get("outlook_line", ""),
                 })
-            st.dataframe(pd.DataFrame(tbl), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(tbl), hide_index=True, use_container_width=True,
+                         column_config={"경고": st.column_config.TextColumn(width="medium")})
             st.caption(
                 "할인점수 = 밸류에이션(50) + 품질(30) + 안전마진(20) + 이익 방향(−20~+12) + 배당 추세(0~+5) · "
                 "PER 옆 괄호 = 업종 대비 할인율 · F-Score — 는 DART 미확보 · "
                 "이익 급감 종목과 같은 업종 4번째 이후 종목은 제외(아래 목록)"
             )
+            render_risk_notes([(r["code"], r["name"]) for r in dres["rows"]], _risk)
 
             # ── 종목별 상세 ───────────────────────────────────────────
             for r in dres["rows"]:
                 with st.expander(f"💎 {r['name']} — 할인점수 {r['score']} · {r['close']:,.0f}원"):
+                    if "error" not in _risk:
+                        render_risk_box(r["code"])
                     if r.get("narrative"):
                         st.info(f"🧾 {r['narrative']}")
                     st.write(r["summary"])
