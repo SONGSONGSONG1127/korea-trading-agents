@@ -22,7 +22,7 @@ concurrency:
 jobs:
   calc:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60         # 처음 한 번은 270거래일을 모두 받는다. 그 뒤에는 새로 올라온 날만 받는다
     steps:
       - uses: actions/checkout@v4
 
@@ -38,17 +38,11 @@ jobs:
       - name: Install deps
         run: pip install "pandas>=2.2.0" "numpy>=1.26.0" "requests>=2.32.0"
 
-      # 인증키 없이 접속만 되는지 본다 (해외 서버에서 막히면 여기서 멈춘다)
-      - name: Check data.go.kr
-        run: 'curl -sS -m 30 -o /dev/null -w "HTTP %{http_code}\n" https://apis.data.go.kr/1160100/GetStockSecuritiesInfoService_V3/getStockPriceInfo_V3'
-
-      - name: Check DART
-        run: 'curl -sS -m 30 -o /dev/null -w "HTTP %{http_code}\n" https://opendart.fss.or.kr/api/list.json'
-
-      - uses: actions/cache@v4
+      # 이미 받은 날의 시세. 중간에 실패해도 받은 만큼 남겨 다음 실행이 이어서 받는다
+      - uses: actions/cache/restore@v4
         with:
           path: .cache/risk_flags/days
-          key: risk-days-${{ github.run_id }}
+          key: risk-days-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: risk-days-
 
       - name: Calculate
@@ -56,6 +50,12 @@ jobs:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: python scripts/risk_flags_daily.py
+
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('.cache/risk_flags/days/*') != ''
+        with:
+          path: .cache/risk_flags/days
+          key: risk-days-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Publish
         run: |

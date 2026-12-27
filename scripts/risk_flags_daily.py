@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -37,6 +38,7 @@ PRICE_URL = "https://apis.data.go.kr/1160100/GetStockSecuritiesInfoService_V3/ge
 DART_URL = "https://opendart.fss.or.kr/api/list.json"
 HTTP = {401: "인증키가 맞지 않습니다", 403: "활용신청 상태를 확인하세요", 404: "서비스 주소가 바뀌었습니다",
         429: "호출 한도를 넘었습니다"}
+WEB = requests.Session()                     # 연결을 이어 써서 해외 서버(GitHub)에서도 빨리 받는다
 
 
 class Stop(Exception):
@@ -55,7 +57,7 @@ def get(url: str, params: dict, what: str) -> dict:
     why = ""
     for k in range(5):
         try:
-            r = requests.get(url, params=params, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+            r = WEB.get(url, params=params, timeout=(10, 60), headers={"User-Agent": "Mozilla/5.0"})
             if r.status_code in HTTP:
                 raise Stop(f"{what}: {HTTP[r.status_code]} (HTTP {r.status_code})")
             if r.status_code == 200:
@@ -65,7 +67,7 @@ def get(url: str, params: dict, what: str) -> dict:
             why = "인증키나 호출 한도를 확인하세요"
         except requests.RequestException as e:
             why = type(e).__name__
-        time.sleep(2 * (k + 1))
+        time.sleep(5 * (k + 1))                        # GitHub 서버에서 가끔 연결이 안 된다. 약 2분까지 다시 해 본다
     raise Stop(f"{what}: 받지 못했습니다 ({why})")
 
 
@@ -213,5 +215,5 @@ if __name__ == "__main__":
     try:
         main()
     except Stop as e:
-        print(f"멈춤: {e}")
+        print(("::error::" if os.getenv("GITHUB_ACTIONS") else "") + f"멈춤: {e}")   # GitHub 실행 화면 위쪽에 이유가 보인다
         sys.exit(1)
