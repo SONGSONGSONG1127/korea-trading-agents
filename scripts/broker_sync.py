@@ -26,10 +26,11 @@ def main() -> None:
     if not msg:
         print("실전투자 설정 없음 — 스킵")
         return
-    print(msg)
     if args.dry:
+        print(msg)
         return
     from agents.notify import send_telegram
+    # 보고문(운용자산·보유 내역)은 텔레그램으로만 보낸다. 공개 저장소의 실행 로그는 누구나 볼 수 있다
     print(f"sent={send_telegram(msg)}")
 
 
